@@ -110,6 +110,10 @@ java_binary_host {
     defaults: ["apksigner-defaults"],
     wrapper: "etc/apksigner",
     static_libs: ["apksig"],
+    runtime_host_tool_deps: [
+        "dirname",
+        "basename",
+    ],
     target: {
         windows: {
             enabled: true,
