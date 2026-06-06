@@ -94,4 +94,13 @@ else
     jarpath="$libdir/$jarfile"
 fi
 
+if [[ "$javaOpts" == *"-Djava.library.path="* ]]; then
+    # --enable-native-access was introduced in Java 17. Test if the host JVM
+    # supports it before injecting it to avoid breaking older Java runtimes.
+    nativeAccessFlag="--enable-native-access=ALL-UNNAMED"
+    if java "$nativeAccessFlag" -version >/dev/null 2>&1; then
+        javaOpts="${javaOpts} ${nativeAccessFlag}"
+    fi
+fi
+
 exec java $javaOpts -jar "$jarpath" "$@"
