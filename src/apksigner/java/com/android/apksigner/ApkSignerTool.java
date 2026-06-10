@@ -1128,11 +1128,19 @@ public class ApkSignerTool {
         }
         if (printCerts) {
             List<X509Certificate> signingCerts = lineage.getCertificatesInLineage();
-            for (int i = 0; i < signingCerts.size(); i++) {
+            int numCerts = signingCerts.size();
+            for (int i = 0; i < numCerts; i++) {
                 X509Certificate signerCert = signingCerts.get(i);
                 SignerCapabilities signerCapabilities = lineage.getSignerCapabilities(signerCert);
-                printCertificate(signerCert, "Signer #" + (i + 1) + " in lineage", verbose,
-                        printCertsPem);
+                String signerName = "Signer #" + (i + 1) + " in lineage";
+                if (lineage.hasHybridSigners()) {
+                    if (i == (numCerts - 2)) {
+                        signerName = "V3.2 Hybrid Classical Signer";
+                    } else if (i == (numCerts - 1)) {
+                        signerName = "V3.2 Hybrid PQC Signer";
+                    }
+                }
+                printCertificate(signerCert, signerName, verbose, printCertsPem);
                 printCapabilities(signerCapabilities);
             }
         }
