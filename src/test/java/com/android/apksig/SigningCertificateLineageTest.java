@@ -597,6 +597,34 @@ public class SigningCertificateLineageTest {
     }
 
     @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void testLineageFromAPKWithV32BlockContainsExpectedSigners() throws Exception {
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            SignerConfig firstSigner =
+                    getSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+            SignerConfig secondSigner =
+                    getSignerConfigFromResources(SECOND_RSA_2048_SIGNER_RESOURCE_NAME);
+            SignerConfig thirdSigner =
+                    getSignerConfigFromResources(THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
+            SignerConfig pqcSigner =
+                    getSignerConfigFromResources(ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            List<SignerConfig> expectedSigners =
+                    Arrays.asList(firstSigner, secondSigner, thirdSigner, pqcSigner);
+            DataSource apkDataSource =
+                    Resources.toDataSource(
+                            getClass(), "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk");
+            SigningCertificateLineage lineageFromApk =
+                    SigningCertificateLineage.readFromApkDataSource(apkDataSource);
+            assertLineageContainsExpectedSigners(lineageFromApk, expectedSigners);
+            assertTrue(lineageFromApk.hasHybridSigners());
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
     public void testLineageFromAPKWithV31BlockContainsExpectedSigners() throws Exception {
         SignerConfig firstSigner = getSignerConfigFromResources(
                 FIRST_RSA_2048_SIGNER_RESOURCE_NAME);

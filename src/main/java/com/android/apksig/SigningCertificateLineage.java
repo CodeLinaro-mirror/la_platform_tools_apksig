@@ -107,9 +107,29 @@ public class SigningCertificateLineage {
      */
     private final List<SigningCertificateNode> mSigningLineage;
 
+    private final boolean mHasHybridSigners;
+
     private SigningCertificateLineage(int minSdkVersion, List<SigningCertificateNode> list) {
+        this(minSdkVersion, list, false);
+    }
+
+    private SigningCertificateLineage(
+            int minSdkVersion, List<SigningCertificateNode> list, boolean hasHybridSigners) {
         mMinSdkVersion = minSdkVersion;
         mSigningLineage = list;
+        mHasHybridSigners = hasHybridSigners;
+    }
+
+    /**
+     * Returns {@code true} if the current signature scheme of this lineage is a hybrid
+     * configuration containing both a classical and a PQC signer.
+     *
+     * <p>When true, this lineage mirrors the platform's implicit rotation behavior; the classical
+     * signer is represented as the penultimate certificate in the lineage, and the PQC signer is
+     * represented as the current / last certificate.
+     */
+    public boolean hasHybridSigners() {
+        return mHasHybridSigners;
     }
 
     /**
@@ -202,7 +222,11 @@ public class SigningCertificateLineage {
 
     public static SigningCertificateLineage readFromApkDataSource(DataSource apk)
             throws IOException, ApkFormatException {
-        return readFromApkDataSource(apk, /* readV31Lineage= */ true,  /* readV3Lineage= */true);
+        return readFromApkDataSource(
+                apk,
+                /* readV32Lineage= */ true,
+                /* readV31Lineage= */ true,
+                /* readV3Lineage= */ true);
     }
 
     /**
@@ -215,14 +239,15 @@ public class SigningCertificateLineage {
 
     public static SigningCertificateLineage readV31FromApkDataSource(DataSource apk)
             throws IOException, ApkFormatException {
-            return readFromApkDataSource(apk, /* readV31Lineage= */ true,
-                        /* readV3Lineage= */ false);
+        return readFromApkDataSource(
+                apk,
+                /* readV32Lineage= */ false,
+                /* readV31Lineage= */ true,
+                /* readV3Lineage= */ false);
     }
 
     private static SigningCertificateLineage readFromApkDataSource(
-            DataSource apk,
-            boolean readV31Lineage,
-            boolean readV3Lineage)
+            DataSource apk, boolean readV32Lineage, boolean readV31Lineage, boolean readV3Lineage)
             throws IOException, ApkFormatException {
         ApkUtils.ZipSections zipSections;
         try {
@@ -232,6 +257,21 @@ public class SigningCertificateLineage {
         }
 
         List<SignatureInfo> signatureInfoList = new ArrayList<>();
+        if (readV32Lineage) {
+            try {
+                ApkSigningBlockUtils.Result result =
+                        new ApkSigningBlockUtils.Result(
+                                ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V32);
+                signatureInfoList.add(
+                        ApkSigningBlockUtils.findSignature(
+                                apk,
+                                zipSections,
+                                V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                                result));
+            } catch (ApkSigningBlockUtils.SignatureNotFoundException ignored) {
+                // This could be expected if there's only a V3 signature block.
+            }
+        }
         if (readV31Lineage) {
             try {
                 ApkSigningBlockUtils.Result result = new ApkSigningBlockUtils.Result(
@@ -256,17 +296,23 @@ public class SigningCertificateLineage {
             }
         }
         if (signatureInfoList.isEmpty()) {
-            String message;
-            if (readV31Lineage && readV3Lineage) {
-                message = "The provided APK does not contain a valid V3 nor V3.1 signature block.";
-            } else if (readV31Lineage) {
-                message = "The provided APK does not contain a valid V3.1 signature block.";
-            } else if (readV3Lineage) {
-                message = "The provided APK does not contain a valid V3 signature block.";
-            } else {
-                message = "No signature blocks were requested.";
+            List<String> requestedBlocks = new ArrayList<>();
+            if (readV32Lineage) {
+                requestedBlocks.add("V3.2");
             }
-            throw new IllegalArgumentException(message);
+            if (readV31Lineage) {
+                requestedBlocks.add("V3.1");
+            }
+            if (readV3Lineage) {
+                requestedBlocks.add("V3");
+            }
+            if (requestedBlocks.isEmpty()) {
+                throw new IllegalArgumentException("No signature blocks were requested.");
+            }
+            throw new IllegalArgumentException(
+                    "The provided APK does not contain a valid "
+                            + String.join(" nor ", requestedBlocks)
+                            + " signature block.");
         }
 
         List<SigningCertificateLineage> lineages = new ArrayList<>(1);
@@ -279,17 +325,75 @@ public class SigningCertificateLineage {
             //   * length-prefixed sequence of length-prefixed signatures
             //   * length-prefixed public key
             ByteBuffer signers = getLengthPrefixedSlice(signatureInfo.signatureBlock);
+            List<SigningCertificateLineage> blockLineages = new ArrayList<>();
             while (signers.hasRemaining()) {
                 ByteBuffer signer = getLengthPrefixedSlice(signers);
                 ByteBuffer signedData = getLengthPrefixedSlice(signer);
                 try {
                     SigningCertificateLineage lineage = readFromSignedData(signedData);
-                    lineages.add(lineage);
+                    blockLineages.add(lineage);
                 } catch (IllegalArgumentException ignored) {
                     // The current signer block does not contain a valid lineage, but it is possible
                     // another block will.
                 }
             }
+            // If exactly two lineages from the signature block are found, this could potentially be
+            // a hybrid signature block.
+            if (blockLineages.size() == 2) {
+                SigningCertificateLineage lineage1 = blockLineages.get(0);
+                SigningCertificateLineage lineage2 = blockLineages.get(1);
+                // Both of the signers in a hybrid block must have the same size.
+                if (lineage1.size() > 1 && lineage1.size() == lineage2.size()) {
+                    try {
+                        X509Certificate sharedCert =
+                                lineage1.getCertificatesInLineage().get(lineage1.size() - 2);
+                        SigningCertificateLineage sub1 = lineage1.getSubLineage(sharedCert);
+                        SigningCertificateLineage sub2 = lineage2.getSubLineage(sharedCert);
+                        // Both of the signers in a hybrid block must have the same signing history.
+                        if (sub1.containsSameHistory(sub2)) {
+                            X509Certificate cert1 =
+                                    lineage1.getCertificatesInLineage().get(lineage1.size() - 1);
+                            X509Certificate cert2 =
+                                    lineage2.getCertificatesInLineage().get(lineage2.size() - 1);
+                            boolean isCert1Pqc =
+                                    ApkSigningBlockUtils.isPqcSigner(
+                                            Collections.singletonList(cert1));
+                            boolean isCert2Pqc =
+                                    ApkSigningBlockUtils.isPqcSigner(
+                                            Collections.singletonList(cert2));
+                            if (isCert1Pqc != isCert2Pqc) {
+                                SigningCertificateLineage classicalLineage =
+                                        isCert1Pqc ? lineage2 : lineage1;
+                                SigningCertificateLineage pqcLineage =
+                                        isCert1Pqc ? lineage1 : lineage2;
+                                // Add all the shared signers to the new lineage, then add the
+                                // classical signer as the next to last and the PQC signer as the
+                                // last to remain consistent with the platform's handling.
+                                List<SigningCertificateNode> hybridNodes =
+                                        new ArrayList<>(sub1.mSigningLineage);
+                                hybridNodes.add(
+                                        classicalLineage.mSigningLineage.get(
+                                                classicalLineage.mSigningLineage.size() - 1));
+                                hybridNodes.add(
+                                        pqcLineage.mSigningLineage.get(
+                                                pqcLineage.mSigningLineage.size() - 1));
+                                SigningCertificateLineage hybridLineage =
+                                        new SigningCertificateLineage(
+                                                Math.min(
+                                                        classicalLineage.mMinSdkVersion,
+                                                        pqcLineage.mMinSdkVersion),
+                                                hybridNodes,
+                                                true);
+                                lineages.add(hybridLineage);
+                                continue;
+                            }
+                        }
+                    } catch (Exception e) {
+                        // ignore and fall through to addAll
+                    }
+                }
+            }
+            lineages.addAll(blockLineages);
         }
 
         SigningCertificateLineage result;
@@ -880,8 +984,10 @@ public class SigningCertificateLineage {
         while (descendantIndex < descendantLineage.size()) {
             mergedLineage.add(descendantLineage.mSigningLineage.get(descendantIndex++));
         }
-        return new SigningCertificateLineage(Math.min(mMinSdkVersion, otherLineage.mMinSdkVersion),
-                mergedLineage);
+        return new SigningCertificateLineage(
+                Math.min(mMinSdkVersion, otherLineage.mMinSdkVersion),
+                mergedLineage,
+                descendantLineage.hasHybridSigners());
     }
 
     /**
