@@ -588,6 +588,7 @@ public class ApkSignerTool {
         boolean verbose = false;
         boolean warningsTreatedAsErrors = false;
         boolean verifySourceStamp = false;
+        boolean verifyAllSignatures = false;
         File v4SignatureFile = null;
         OptionsParser optionsParser = new OptionsParser(params);
         String optionName;
@@ -627,6 +628,8 @@ public class ApkSignerTool {
             } else if ("stamp-cert-digest".equals(optionName)) {
                 sourceCertDigest = optionsParser.getRequiredValue(
                         "Expected source stamp certificate digest");
+            } else if ("verify-all-signatures".equals(optionName)) {
+                verifyAllSignatures = optionsParser.getOptionalBooleanValue(true);
             } else {
                 throw new ParameterException(
                         "Unsupported option: " + optionOriginalForm + ". See --help for supported"
@@ -675,6 +678,7 @@ public class ApkSignerTool {
             }
             apkVerifierBuilder.setV4SignatureFile(v4SignatureFile);
         }
+        apkVerifierBuilder.setVerifyAllSignatures(verifyAllSignatures);
 
         ApkVerifier apkVerifier = apkVerifierBuilder.build();
         ApkVerifier.Result result;
