@@ -2279,6 +2279,88 @@ public class ApkVerifierTest {
         assertTrue(!ApkVerifier.compareDigests(firstDigest, secondDigest));
     }
 
+    @Test
+    public void testVerifyAllSignatures_v1V2V3MinSdk24_allSignaturesVerified() throws Exception {
+        // The verify all signatures option is intended to report all signatures present in an APK
+        // even if that signature will never be verified by the supported platform versions. For
+        // instance, an APK with a V1 and v2 signature would never have the V1 signature verified by
+        // a platform when the minSdkVersion is set to 24 since all platform versions will use at
+        // least the v2 signature. This test verifies that the verify all signatures option will
+        // still return the v1 signature for an APK with a minSdkVersion of 24.
+        byte[] apkBytes = Resources.toByteArray(getClass(), "v1v2v3-rsa-2048-minSdk24.apk");
+
+        ApkVerifier.Result result =
+                new ApkVerifier.Builder(DataSources.asDataSource(ByteBuffer.wrap(apkBytes)))
+                        .setVerifyAllSignatures(true)
+                        .build()
+                        .verify();
+
+        assertVerified(result);
+        assertTrue(result.getV1SchemeSigners().size() > 0);
+        assertTrue(result.getV2SchemeSigners().size() > 0);
+        assertTrue(result.getV3SchemeSigners().size() > 0);
+    }
+
+    @Test
+    public void testVerifyAllSignatures_v2V3MinSdk24_verifiesWithoutV1() throws Exception {
+        // When an APK has a minSdkVersion of 24 and does not have a v1 signature, the verify all
+        // signatures option should report the v2 and v3 signatures and not fail due to the missing
+        // v1 signature.
+        byte[] apkBytes = Resources.toByteArray(getClass(), "v2v3-rsa-2048-minSdk24.apk");
+
+        ApkVerifier.Result result =
+                new ApkVerifier.Builder(DataSources.asDataSource(ByteBuffer.wrap(apkBytes)))
+                        .setVerifyAllSignatures(true)
+                        .build()
+                        .verify();
+
+        assertVerified(result);
+        assertTrue(result.getV1SchemeSigners().isEmpty());
+        assertTrue(result.getV2SchemeSigners().size() > 0);
+        assertTrue(result.getV3SchemeSigners().size() > 0);
+        // Ensure no "missing" errors were merged into the main result.
+        for (IssueWithParams error : result.getErrors()) {
+            if (error.getIssue() == Issue.JAR_SIG_NO_SIGNATURES
+                    || error.getIssue() == Issue.JAR_SIG_NO_MANIFEST) {
+                fail("Result should not contain missing V1 errors when V1 is not required");
+            }
+        }
+    }
+
+    @Test
+    public void testVerifyAllSignaturesDisabled_v1V2V3MinSdk24_v1Ignored() throws Exception {
+        // When an APK has a minSdkVersion of 24 and a v1, v2, and v3 signature, but the verify all
+        // signatures option is not set, then the v1 signature should still be ignored as before.
+        byte[] apkBytes = Resources.toByteArray(getClass(), "v1v2v3-rsa-2048-minSdk24.apk");
+
+        ApkVerifier.Result result =
+                new ApkVerifier.Builder(DataSources.asDataSource(ByteBuffer.wrap(apkBytes)))
+                        .build()
+                        .verify();
+
+        assertVerified(result);
+        assertTrue(result.getV1SchemeSigners().isEmpty());
+        assertTrue(result.getV2SchemeSigners().size() > 0);
+        assertTrue(result.getV3SchemeSigners().size() > 0);
+    }
+
+    @Test
+    public void testVerifyAllSignatures_v2V3MinSdk23_failsV1Required() throws Exception {
+        // When an APK has a minSdkVersion of 23 (in this case, overridden by the test) but only
+        // has a v2 and v3 signature, the verify all signatures option should not cause the
+        // verification to ignore the missing v1 signature.
+        byte[] apkBytes = Resources.toByteArray(getClass(), "v2v3-rsa-2048-minSdk24.apk");
+
+        ApkVerifier.Result result =
+                new ApkVerifier.Builder(DataSources.asDataSource(ByteBuffer.wrap(apkBytes)))
+                        .setMinCheckedPlatformVersion(AndroidSdkVersion.M)
+                        .setVerifyAllSignatures(true)
+                        .build()
+                        .verify();
+
+        assertVerificationFailure(result, Issue.JAR_SIG_NO_MANIFEST);
+    }
+
     private ApkVerifier.Result verify(String apkFilenameInResources)
             throws IOException, ApkFormatException, NoSuchAlgorithmException {
         return verify(apkFilenameInResources, null, null);

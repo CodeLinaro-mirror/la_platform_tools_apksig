@@ -28,6 +28,10 @@ range of API Levels.
 --in                  APK file to verify. This is an alternative to specifying
                       the APK as the very last parameter, after all options.
 
+--verify-all-signatures Verify all signatures schemes within the APK even if the APK's
+                      SDK range would prevent those platform versions from seeing the
+                      earlier signature schemes.
+
 -h, --help            Show help about this command and exit
 
 
