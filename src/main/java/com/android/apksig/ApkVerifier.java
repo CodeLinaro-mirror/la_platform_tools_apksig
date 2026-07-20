@@ -116,18 +116,21 @@ public class ApkVerifier {
 
     private final Integer mMinSdkVersion;
     private final int mMaxSdkVersion;
+    private final boolean mVerifyAllSignatures;
 
     private ApkVerifier(
             File apkFile,
             DataSource apkDataSource,
             File v4SignatureFile,
             Integer minSdkVersion,
-            int maxSdkVersion) {
+            int maxSdkVersion,
+            boolean verifyAllSignatures) {
         mApkFile = apkFile;
         mApkDataSource = apkDataSource;
         mV4SignatureFile = v4SignatureFile;
         mMinSdkVersion = minSdkVersion;
         mMaxSdkVersion = maxSdkVersion;
+        mVerifyAllSignatures = verifyAllSignatures;
     }
 
     /**
@@ -220,7 +223,7 @@ public class ApkVerifier {
             RunnablesExecutor executor = RunnablesExecutor.SINGLE_THREADED;
             int v32HybridMinSdkVersion = 0;
             int v32HybridMaxSdkVersion = 0;
-            if (maxSdkVersion >= MIN_SDK_WITH_V32_SUPPORT) {
+            if (mVerifyAllSignatures || maxSdkVersion >= MIN_SDK_WITH_V32_SUPPORT) {
                 try {
                     ApkSigningBlockUtils.Result v32Result =
                             new V3SchemeVerifier.Builder(
@@ -253,7 +256,7 @@ public class ApkVerifier {
             // also includes stripping protection for the minimum SDK version on which the rotated
             // signing key should be used.
             int v31RotationMinSdkVersion = 0;
-            if (maxSdkVersion >= MIN_SDK_WITH_V31_SUPPORT) {
+            if (mVerifyAllSignatures || maxSdkVersion >= MIN_SDK_WITH_V31_SUPPORT) {
                 try {
                     V3SchemeVerifier.Builder builder =
                             new V3SchemeVerifier.Builder(
@@ -291,7 +294,7 @@ public class ApkVerifier {
             // Android P and newer attempts to verify APKs using APK Signature Scheme v3; since a
             // V3.1 block should only be written with a V3.0 block, always perform the V3.0 check
             // if the minSdkVersion supports V3.0.
-            if (maxSdkVersion >= AndroidSdkVersion.P) {
+            if (mVerifyAllSignatures || maxSdkVersion >= AndroidSdkVersion.P) {
                 try {
                     V3SchemeVerifier.Builder builder = new V3SchemeVerifier.Builder(apk,
                             zipSections, Math.max(minSdkVersion, AndroidSdkVersion.P),
@@ -331,7 +334,9 @@ public class ApkVerifier {
             // ignore APK Signature Scheme v3 signatures and always attempt to verify either JAR or
             // APK Signature Scheme v2 signatures.  Android P onwards verifies v2 signatures only if
             // no APK Signature Scheme v3 (or newer scheme) signatures were found.
-            if (minSdkVersion < AndroidSdkVersion.P || foundApkSigSchemeIds.isEmpty()) {
+            if (mVerifyAllSignatures
+                    || minSdkVersion < AndroidSdkVersion.P
+                    || foundApkSigSchemeIds.isEmpty()) {
                 try {
                     ApkSigningBlockUtils.Result v2Result =
                             V2SchemeVerifier.verify(
@@ -392,7 +397,9 @@ public class ApkVerifier {
         // ignore APK Signature Scheme v2 signatures and always attempt to verify JAR signatures.
         // Android N onwards verifies JAR signatures only if no APK Signature Scheme v2 (or newer
         // scheme) signatures were found.
-        if ((minSdkVersion < AndroidSdkVersion.N) || (foundApkSigSchemeIds.isEmpty())) {
+        if (mVerifyAllSignatures
+                || minSdkVersion < AndroidSdkVersion.N
+                || foundApkSigSchemeIds.isEmpty()) {
             V1SchemeVerifier.Result v1Result =
                     V1SchemeVerifier.verify(
                             apk,
@@ -401,10 +408,34 @@ public class ApkVerifier {
                             foundApkSigSchemeIds,
                             minSdkVersion,
                             maxSdkVersion);
-            result.mergeFrom(v1Result);
-            signatureSchemeApkContentDigests.put(
-                    ApkSigningBlockUtils.VERSION_JAR_SIGNATURE_SCHEME,
-                    getApkContentDigestFromV1SigningScheme(cdRecords, apk, zipSections));
+
+            // Since v1 was initially the only supported signature scheme until SDK version 24, the
+            // v1 verifier always adds an error to the result when the v1 scheme is missing instead
+            // of throwing a SignatureNotFoundException; note that v1 is missing if either of the
+            // expected errors are in the result.
+            boolean v1Missing = false;
+            if (mVerifyAllSignatures) {
+                for (IssueWithParams error : v1Result.getErrors()) {
+                    if (error.getIssue() == Issue.JAR_SIG_NO_SIGNATURES
+                            || error.getIssue() == Issue.JAR_SIG_NO_MANIFEST) {
+                        v1Missing = true;
+                        break;
+                    }
+                }
+            }
+            boolean v1Required =
+                    (minSdkVersion < AndroidSdkVersion.N) || foundApkSigSchemeIds.isEmpty();
+            if (v1Missing && !v1Required) {
+                // If the v1 signature is missing but not required, then the caller only wanted
+                // to verify all signatures present in the APK; since it won't cause signature
+                // verification to fail on platform versions supported by the APK, do not merge
+                // with the global result.
+            } else {
+                result.mergeFrom(v1Result);
+                signatureSchemeApkContentDigests.put(
+                        ApkSigningBlockUtils.VERSION_JAR_SIGNATURE_SCHEME,
+                        getApkContentDigestFromV1SigningScheme(cdRecords, apk, zipSections));
+            }
         }
         if (result.containsErrors()) {
             return result;
@@ -3942,6 +3973,7 @@ public class ApkVerifier {
 
         private Integer mMinSdkVersion;
         private int mMaxSdkVersion = Integer.MAX_VALUE;
+        private boolean mVerifyAllSignatures = false;
 
         /**
          * Constructs a new {@code Builder} for verifying the provided APK file.
@@ -3999,6 +4031,23 @@ public class ApkVerifier {
             return this;
         }
 
+        /**
+         * Sets whether the verifier should verify all signature scheme versions present in the APK
+         * regardless of whether they would actually apply to the APK's SDK range.
+         *
+         * <p>The verifier will still enforce that all necessary signatures are present for the
+         * APK's SDK range, but it will allow the caller to see all signature scheme versions and
+         * their corresponding signatures present in the APK without overriding the minSdkVersion.
+         *
+         * @param verifyAllSignatures whether the verifier should check for all signature scheme
+         *     versions even if the APK's SDK range would never verify these signatures due to the
+         *     presence of a later signature scheme
+         */
+        public Builder setVerifyAllSignatures(boolean verifyAllSignatures) {
+            mVerifyAllSignatures = verifyAllSignatures;
+            return this;
+        }
+
         public Builder setV4SignatureFile(File v4SignatureFile) {
             mV4SignatureFile = v4SignatureFile;
             return this;
@@ -4014,7 +4063,8 @@ public class ApkVerifier {
                     mApkDataSource,
                     mV4SignatureFile,
                     mMinSdkVersion,
-                    mMaxSdkVersion);
+                    mMaxSdkVersion,
+                    mVerifyAllSignatures);
         }
     }
 
