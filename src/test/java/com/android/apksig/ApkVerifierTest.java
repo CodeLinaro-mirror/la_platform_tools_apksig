@@ -29,6 +29,7 @@ import static com.android.apksig.internal.util.Resources.SECOND_RSA_2048_SIGNER_
 import static com.android.apksig.internal.util.Resources.THIRD_RSA_2048_SIGNER_RESOURCE_NAME;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
@@ -2147,6 +2148,99 @@ public class ApkVerifierTest {
                     SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
                     ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
             assertResultContainsSigners(result, FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void verifyV32_onlyHybridBlockMinSdk37_verifies() throws Exception {
+        // An APK targeting SDK 37+ is allowed to be signed exclusively with a v3.2 hybrid block.
+        // This test verifies that such an APK is accepted, is verified using the v3.2 scheme, and
+        // that both the classical and PQC signers are reported as verified signing certificates.
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            ApkVerifier.Result result = verify("v32-only-minSdk37.apk");
+
+            assertVerified(result);
+            assertTrue(result.isVerifiedUsingV32Scheme());
+            assertFalse(result.isVerifiedUsingV3Scheme());
+            assertFalse(result.isVerifiedUsingV31Scheme());
+            assertFalse(result.isVerifiedUsingV2Scheme());
+            assertFalse(result.isVerifiedUsingV1Scheme());
+            assertResultContainsV32Signers(
+                    result,
+                    FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                    ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void verifyV32_onlyHybridBlockTargetingPre37_fails() throws Exception {
+        // When an APK is signed only with a v3.2 hybrid block but targets a platform release
+        // prior to SDK version 37, signature verification must fail because pre-37 platforms
+        // do not support the v3.2 hybrid scheme and require a previous signature scheme.
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            ApkVerifier.Result result = verifyForMinSdkVersion("v32-only-minSdk37.apk", 28);
+
+            assertVerificationFailure(result, Issue.JAR_SIG_NO_MANIFEST);
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void verifyV3_pqcSignerInV30Block_fails() throws Exception {
+        // Standalone PQC signers are not currently supported by the platform in the v3.0
+        // signing block; PQC signing is only permitted in the v3.2 hybrid block.
+        // The APK used as the base for the next three single PQC signer tests has a minSdkVersion
+        // of 37, so they should continue to fail once single PQC signing is supported since the
+        // minimum SDK version would not support this PQC signature.
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            ApkVerifier.Result result = verify("v3-only-mldsa.apk");
+
+            assertVerificationFailure(result, Issue.V3_PQC_SIGNER_NOT_SUPPORTED);
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void verifyV31_rotatedPqcSignerInV31Block_fails() throws Exception {
+        // Standalone PQC signers are not supported in the v3.1 key rotation block;
+        // rotation to a PQC key must be performed through the v3.2 hybrid block.
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            ApkVerifier.Result result = verify("v31-mldsa-v3-rsa-2048.apk");
+
+            assertVerificationFailure(result, Issue.V3_PQC_SIGNER_NOT_SUPPORTED);
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void verifyV2_pqcSignerInV2Block_fails() throws Exception {
+        // Similar to the tests above, standalone PQC signers are not yet supported in the v2 block.
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            ApkVerifier.Result result = verify("v2-only-mldsa.apk");
+
+            assertVerificationFailure(result, Issue.V2_SIG_UNSUPPORTED_PQC_ALGORITHM);
         } finally {
             Security.removeProvider(conscryptProvider.getName());
         }

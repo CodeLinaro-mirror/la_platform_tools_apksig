@@ -1995,7 +1995,7 @@ public class ApkSignerTest {
                                 .setSourceStampSignerConfig(sourceStampSigner));
 
         ApkVerifier.Result sourceStampVerificationResult =
-                verifyForMinSdkVersion(signedApk, /* minSdkVersion= */ AndroidSdkVersion.N);
+                verifyForMinSdkVersion(signedApk, /* minSdkVersion= */ AndroidSdkVersion.P);
         assertSourceStampVerified(signedApk, sourceStampVerificationResult);
     }
 
@@ -3814,6 +3814,104 @@ public class ApkSignerTest {
                     true,
                     FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
                     THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void testV32_onlyHybridBlock_minSdkVersion37_signed() throws Exception {
+        // The v3.2 hybrid block is supported starting from SDK version 37. While it is not
+        // recommended, an APK with a minSdkVersion of 37 or later could be signed with only the
+        // v3.2 signature scheme and pass signature verification on all supported devices. This test
+        // verifies that a hybrid only signing config is support for a minSdkVersion 37 APK.
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            ApkSigner.SignerConfig classicalSigner =
+                    getDefaultSignerConfigFromResources(
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            false,
+                            V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                            null);
+            ApkSigner.SignerConfig pqcSigner =
+                    getDefaultSignerConfigFromResources(
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                            false,
+                            V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                            null);
+            ApkSigner.HybridSignerConfig hybridSignerConfig =
+                    new ApkSigner.HybridSignerConfig.Builder()
+                            .setClassicalSignerConfig(classicalSigner)
+                            .setPqcSignerConfig(pqcSigner)
+                            .build();
+
+            File signedApk =
+                    sign(
+                            "original.apk",
+                            new ApkSigner.Builder(List.of())
+                                    .setMinSdkVersion(V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT)
+                                    .setV1SigningEnabled(false)
+                                    .setV2SigningEnabled(false)
+                                    .setV3SigningEnabled(true)
+                                    .setV4SigningEnabled(false)
+                                    .setHybridSignerConfig(hybridSignerConfig));
+            ApkVerifier.Result result =
+                    verify(signedApk, V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT);
+
+            assertVerified(result);
+            assertTrue(result.isVerifiedUsingV32Scheme());
+            assertFalse(result.isVerifiedUsingV3Scheme());
+            assertFalse(result.isVerifiedUsingV31Scheme());
+            assertFalse(result.isVerifiedUsingV2Scheme());
+            assertFalse(result.isVerifiedUsingV1Scheme());
+            assertEquals(1, result.getSignerCertificates().size());
+            assertEquals(pqcSigner.getCertificates().get(0), result.getSignerCertificates().get(0));
+            assertResultContainsV32SignersTargetingSdkVersion(
+                    result,
+                    V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                    SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                    ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+        } finally {
+            Security.removeProvider(conscryptProvider.getName());
+        }
+    }
+
+    @Test
+    @Ignore("b/462818872: Restore when BC provider in tree supports ML-DSA")
+    public void testV32_onlyHybridBlock_minSdkBelow37_throwsException() throws Exception {
+        // Similar to the test above, if an APK's minSdkVersion is less than 37, it will require a
+        // single singer config to be used in a previous signature scheme. This test verifies that
+        // an APK with a minSdkVersion < 37 fails the signing request if the caller only provided
+        // a hybrid signing config.
+        Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+        Security.addProvider(conscryptProvider);
+        try {
+            ApkSigner.SignerConfig classicalSigner =
+                    getDefaultSignerConfigFromResources(SECOND_RSA_2048_SIGNER_RESOURCE_NAME);
+            ApkSigner.SignerConfig pqcSigner =
+                    getDefaultSignerConfigFromResources(ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            ApkSigner.HybridSignerConfig hybridSignerConfig =
+                    new ApkSigner.HybridSignerConfig.Builder()
+                            .setClassicalSignerConfig(classicalSigner)
+                            .setPqcSignerConfig(pqcSigner)
+                            .build();
+
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            new ApkSigner.Builder(List.of())
+                                    .setMinSdkVersion(36)
+                                    .setHybridSignerConfig(hybridSignerConfig)
+                                    .build());
+            assertThrows(
+                    IllegalArgumentException.class,
+                    () ->
+                            sign(
+                                    "original.apk",
+                                    new ApkSigner.Builder(List.of())
+                                            .setHybridSignerConfig(hybridSignerConfig)));
         } finally {
             Security.removeProvider(conscryptProvider.getName());
         }

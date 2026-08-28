@@ -764,15 +764,17 @@ public class ApkSignerTool {
                                 verbose,
                                 printCertsPem);
                     }
-                } else {
-                    String signerPrefix = "";
-                    if (result.isVerifiedUsingV3Scheme()) {
-                        signerPrefix = "V3.0 ";
-                    } else if (result.isVerifiedUsingV2Scheme()) {
-                        signerPrefix = "V2 ";
-                    } else if (result.isVerifiedUsingV1Scheme()) {
-                        signerPrefix = "V1 ";
+                } else if (result.isVerifiedUsingV3Scheme()) {
+                    for (ApkVerifier.Result.V3SchemeSignerInfo signer :
+                            result.getV3SchemeSigners()) {
+                        printCertificate(
+                                signer.getCertificate(),
+                                getV3SignerName(signer, "V3.0 Signer"),
+                                verbose,
+                                printCertsPem);
                     }
+                } else if (result.isVerifiedUsingV2Scheme() || result.isVerifiedUsingV1Scheme()) {
+                    String signerPrefix = result.isVerifiedUsingV2Scheme() ? "V2 " : "V1 ";
                     if (signerCerts.size() == 1) {
                         printCertificate(
                                 signerCerts.get(0),

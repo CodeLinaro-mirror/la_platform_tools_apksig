@@ -20,6 +20,7 @@ import static com.android.apksig.internal.apk.ApkSigningBlockUtils.getLengthPref
 import static com.android.apksig.internal.apk.ApkSigningBlockUtils.readLengthPrefixedByteArray;
 
 import com.android.apksig.ApkVerifier.Issue;
+import com.android.apksig.Constants;
 import com.android.apksig.SigningCertificateLineage;
 import com.android.apksig.apk.ApkFormatException;
 import com.android.apksig.apk.ApkUtils;
@@ -530,6 +531,28 @@ public class V3SchemeVerifier {
             return;
         }
 
+        String schemeVersion = null;
+        switch (mBlockId) {
+            case V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID:
+                schemeVersion = "3.2";
+                break;
+            case V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID:
+                schemeVersion = "3.1";
+                break;
+            case V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID:
+                schemeVersion = "3.0";
+                break;
+            default:
+                schemeVersion = "UNKNOWN";
+        }
+        if (mBlockId != V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID
+                && result.minSdkVersion < Constants.MIN_SDK_WITH_SINGLE_PQC_SUPPORT
+                && ApkSigningBlockUtils.isPqcSigner(result.certs)) {
+            String keyAlgorithm = mainCertificate.getPublicKey().getAlgorithm();
+            result.addError(Issue.V3_PQC_SIGNER_NOT_SUPPORTED, schemeVersion, keyAlgorithm);
+            return;
+        }
+
         // Parse the digests block
         int digestCount = 0;
         while (digests.hasRemaining()) {
@@ -567,20 +590,6 @@ public class V3SchemeVerifier {
         // Parse the additional attributes block.
         int additionalAttributeCount = 0;
         boolean rotationAttrFound = false;
-        String schemeVersion = null;
-        switch (mBlockId) {
-            case V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID:
-                schemeVersion = "3.2";
-                break;
-            case V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID:
-                schemeVersion = "3.1";
-                break;
-            case V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID:
-                schemeVersion = "3.0";
-                break;
-            default:
-                schemeVersion = "UNKNOWN";
-        }
         OptionalInt optionalAttrHybridMinSdkVersion = OptionalInt.empty();
         OptionalInt optionalAttrHybridMaxSdkVersion = OptionalInt.empty();
         while (additionalAttributes.hasRemaining()) {
