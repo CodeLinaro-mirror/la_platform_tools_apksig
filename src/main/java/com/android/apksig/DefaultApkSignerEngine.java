@@ -207,16 +207,19 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
             String createdBy,
             SigningCertificateLineage signingCertificateLineage)
             throws InvalidKeyException {
-        if (signerConfigs.isEmpty() && targetedSignerConfigs.isEmpty()) {
+        if (signerConfigs.isEmpty()
+                && targetedSignerConfigs.isEmpty()
+                && hybridSignerConfig == null) {
             throw new IllegalArgumentException("At least one signer config must be provided");
         }
-        // The V1 signature scheme does not support PQC signing, ensure it is disabled if the
-        // signing config only contains PQC keys.
-        boolean shouldEnableV1 = v1SigningEnabled;
-        mV2SigningEnabled = v2SigningEnabled;
+        boolean hasBaseSigners = !signerConfigs.isEmpty() || !targetedSignerConfigs.isEmpty();
+        // The V1 and V2 signature schemes can only be enabled in the presence of a base single
+        // signer config.
+        boolean shouldEnableV1 = v1SigningEnabled && hasBaseSigners;
+        mV2SigningEnabled = v2SigningEnabled && hasBaseSigners;
         mV3SigningEnabled = v3SigningEnabled;
         mVerityEnabled = verityEnabled;
-        mV2SignaturePending = v2SigningEnabled;
+        mV2SignaturePending = mV2SigningEnabled;
         mV3SignaturePending = v3SigningEnabled;
         mDebuggableApkPermitted = debuggableApkPermitted;
         mOtherSignersSignaturesPreserved = otherSignersSignaturesPreserved;
@@ -230,7 +233,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         mMinSdkVersion = minSdkVersion;
         mSigningCertificateLineage = signingCertificateLineage;
 
-        if (v1SigningEnabled) {
+        if (shouldEnableV1) {
             if (v3SigningEnabled) {
 
                 // v3 signing only supports single signers, of which the oldest (first) will be the
@@ -328,11 +331,12 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
 
     private List<ApkSigningBlockUtils.SignerConfig> createV2SignerConfigs(
             boolean apkSigningBlockPaddingSupported) throws InvalidKeyException {
+        List<ApkSigningBlockUtils.SignerConfig> signerConfigs;
         if (mV3SigningEnabled) {
 
             // v3 signing only supports single signers, of which the oldest (first) will be the one
             // to use for v1 and v2 signing
-            List<ApkSigningBlockUtils.SignerConfig> signerConfig = new ArrayList<>();
+            signerConfigs = new ArrayList<>();
 
             SignerConfig oldestConfig = !mSignerConfigs.isEmpty() ? mSignerConfigs.get(0)
                     : mTargetedSignerConfigs.get(0);
@@ -349,17 +353,25 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
                                     + " the oldest signer to enable v2 signing.");
                 }
             }
-            signerConfig.add(
+            signerConfigs.add(
                     createSigningBlockSignerConfig(
                             oldestConfig,
                             apkSigningBlockPaddingSupported,
                             ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V2));
-            return signerConfig;
         } else {
-            return createSigningBlockSignerConfigs(
-                    apkSigningBlockPaddingSupported,
-                    ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V2);
+            signerConfigs =
+                    createSigningBlockSignerConfigs(
+                            apkSigningBlockPaddingSupported,
+                            ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V2);
         }
+        for (ApkSigningBlockUtils.SignerConfig config : signerConfigs) {
+            if (ApkSigningBlockUtils.isPqcSigner(config.certificates)
+                    && mMinSdkVersion < Constants.MIN_SDK_WITH_SINGLE_PQC_SUPPORT) {
+                throw new InvalidKeyException(
+                        "The V2 signature scheme does not currently support PQC signers");
+            }
+        }
+        return signerConfigs;
     }
 
     private List<ApkSigningBlockUtils.SignerConfig> processV3Configs(
@@ -426,6 +438,15 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
             if (config.minSdkVersion == 0 || config.minSdkVersion < algorithmMinSdkVersion) {
                 config.minSdkVersion = algorithmMinSdkVersion;
             }
+            if (ApkSigningBlockUtils.isPqcSigner(config.certificates)
+                    && config.minSdkVersion < Constants.MIN_SDK_WITH_SINGLE_PQC_SUPPORT) {
+                String keyAlgorithm = config.certificates.get(0).getPublicKey().getAlgorithm();
+                throw new InvalidKeyException(
+                        "Post-quantum (PQC) key algorithm "
+                                + keyAlgorithm
+                                + " is only supported as part of a v3.2 hybrid signing config");
+            }
+
             if (config.minSdkVersion == V3SchemeConstants.DEV_RELEASE) {
                 // If the current signer is targeting the current development release, then set
                 // the signer's minSdkVersion to the last production release and the flag indicating
@@ -455,6 +476,9 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
 
     private List<ApkSigningBlockUtils.SignerConfig> createV3SignerConfigs(
             boolean apkSigningBlockPaddingSupported) throws InvalidKeyException {
+        if (mSignerConfigs.isEmpty() && mTargetedSignerConfigs.isEmpty()) {
+            return Collections.emptyList();
+        }
         return processV3Configs(createSigningBlockSignerConfigs(apkSigningBlockPaddingSupported,
                 ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V3));
     }
@@ -492,6 +516,10 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
     }
 
     private V4SchemeSigner.SignerConfig createV4SignerConfig() throws InvalidKeyException {
+        if (mSignerConfigs.isEmpty() && mTargetedSignerConfigs.isEmpty()) {
+            throw new InvalidKeyException(
+                    "The V4 signature scheme does not currently support hybrid signers");
+        }
         List<ApkSigningBlockUtils.SignerConfig> v4Configs =
                 createSigningBlockSignerConfigs(
                         true, ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V4);
@@ -557,19 +585,30 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
                                         V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT)),
                         apkSigningBlockPaddingSupported,
                         ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V3);
+
         // Verify both of the signers have the same signing history.
-        try {
-            if (!classicalSignerConfig.signingCertificateLineage.containsSameHistory(
-                    pqcSignerConfig.signingCertificateLineage)) {
+        SigningCertificateLineage classicalLineage =
+                classicalSignerConfig.signingCertificateLineage;
+        SigningCertificateLineage pqcLineage = pqcSignerConfig.signingCertificateLineage;
+        if (classicalLineage == null || pqcLineage == null) {
+            if (classicalLineage != pqcLineage) {
                 throw new IllegalStateException(
                         "The signers in the hybrid signer config do not have the same signing "
                                 + "history");
             }
-        } catch (CertificateEncodingException e) {
-            throw new IllegalStateException(
-                    "A certificate in one of the hybrid signer's history could not be parsed: "
-                            + e.getMessage(),
-                    e);
+        } else {
+            try {
+                if (!classicalLineage.containsSameHistory(pqcLineage)) {
+                    throw new IllegalStateException(
+                            "The signers in the hybrid signer config do not have the same signing "
+                                    + "history");
+                }
+            } catch (CertificateEncodingException e) {
+                throw new IllegalStateException(
+                        "A certificate in one of the hybrid signer's history could not be parsed: "
+                                + e.getMessage(),
+                        e);
+            }
         }
 
         // Verify both of the signers are targeting the same minimum SDK version; the maximum is
@@ -1263,26 +1302,35 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
                         v31SignerBuilder.build().generateApkSignatureSchemeV3BlockAndDigests();
                 signingSchemeBlocks.add(v31SigningSchemeBlockAndDigests.signingSchemeBlock);
             }
-            V3SchemeSigner.Builder builder = new V3SchemeSigner.Builder(beforeCentralDir,
-                zipCentralDirectory, eocd, v3SignerConfigs)
-                .setRunnablesExecutor(mExecutor)
-                .setBlockId(V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID);
-            if (v32MinSdkVersion > 0) {
-                builder.setMinSdkVersionForV32(v32MinSdkVersion);
+            if (!v3SignerConfigs.isEmpty()) {
+                V3SchemeSigner.Builder builder =
+                        new V3SchemeSigner.Builder(
+                                        beforeCentralDir,
+                                        zipCentralDirectory,
+                                        eocd,
+                                        v3SignerConfigs)
+                                .setRunnablesExecutor(mExecutor)
+                                .setBlockId(V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID);
+                if (v32MinSdkVersion > 0) {
+                    builder.setMinSdkVersionForV32(v32MinSdkVersion);
+                }
+                if (v32MaxSdkVersion > 0) {
+                    builder.setMaxSdkVersionForV32(v32MaxSdkVersion);
+                }
+                if (v31SignerConfigs != null && !v31SignerConfigs.isEmpty()) {
+                    // The V3.1 stripping protection writes the minimum SDK version from the
+                    // targeted signers as an additional attribute in the V3.0 signing block.
+                    int minSdkVersionForV31 =
+                            v31SignerConfigs.stream()
+                                    .mapToInt(signer -> signer.minSdkVersion)
+                                    .min()
+                                    .orElse(MIN_SDK_WITH_V31_SUPPORT);
+                    builder.setMinSdkVersionForV31(minSdkVersionForV31);
+                }
+                v3SigningSchemeBlockAndDigests =
+                        builder.build().generateApkSignatureSchemeV3BlockAndDigests();
+                signingSchemeBlocks.add(v3SigningSchemeBlockAndDigests.signingSchemeBlock);
             }
-            if (v32MaxSdkVersion > 0) {
-                builder.setMaxSdkVersionForV32(v32MaxSdkVersion);
-            }
-            if (v31SignerConfigs != null && !v31SignerConfigs.isEmpty()) {
-                // The V3.1 stripping protection writes the minimum SDK version from the targeted
-                // signers as an additional attribute in the V3.0 signing block.
-                int minSdkVersionForV31 = v31SignerConfigs.stream().mapToInt(
-                        signer -> signer.minSdkVersion).min().orElse(MIN_SDK_WITH_V31_SUPPORT);
-                builder.setMinSdkVersionForV31(minSdkVersionForV31);
-            }
-            v3SigningSchemeBlockAndDigests =
-                builder.build().generateApkSignatureSchemeV3BlockAndDigests();
-            signingSchemeBlocks.add(v3SigningSchemeBlockAndDigests.signingSchemeBlock);
         }
         if (isEligibleForSourceStamp()) {
             ApkSigningBlockUtils.SignerConfig sourceStampSignerConfig =
@@ -1294,7 +1342,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
                         VERSION_APK_SIGNATURE_SCHEME_V32,
                         v32SigningSchemeBlockAndDigests.digestInfo);
             }
-            if (mV3SigningEnabled) {
+            if (mV3SigningEnabled && v3SigningSchemeBlockAndDigests != null) {
                 signatureSchemeDigestInfos.put(
                         VERSION_APK_SIGNATURE_SCHEME_V3, v3SigningSchemeBlockAndDigests.digestInfo);
             }
@@ -1391,7 +1439,10 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
     @Override
     public boolean isEligibleForSourceStamp() {
         return mSourceStampSignerConfig != null
-                && (mV2SigningEnabled || mV3SigningEnabled || mV1SigningEnabled);
+                && (mV2SigningEnabled
+                        || mV3SigningEnabled
+                        || mV1SigningEnabled
+                        || mHybridSignerConfig != null);
     }
 
     @Override
@@ -2108,9 +2159,6 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
          *     enabled.
          */
         public Builder(List<SignerConfig> signerConfigs, int minSdkVersion) {
-            if (signerConfigs.isEmpty()) {
-                throw new IllegalArgumentException("At least one signer config must be provided");
-            }
             if (signerConfigs.size() > 1) {
                 // APK Signature Scheme v3 only supports single signer, unless a
                 // SigningCertificateLineage is provided, in which case this will be reset to true,
@@ -2147,6 +2195,9 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
          */
         private void setTargetedSignerConfigs() throws InvalidKeyException {
             mTargetedSignerConfigs = new ArrayList<>();
+            if (mSignerConfigs.isEmpty()) {
+                return;
+            }
             SigningCertificateLineage mergedLineage = mergeSignerLineages(mSignerConfigs);
 
             // If no lineage was provided, either globally or with any targeted signers, then exit
@@ -2343,6 +2394,16 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
          * configuration of this builder.
          */
         public DefaultApkSignerEngine build() throws InvalidKeyException {
+            if (mSignerConfigs.isEmpty() && mHybridSignerConfig == null) {
+                throw new IllegalArgumentException("At least one signer config must be provided");
+            }
+            if (mSignerConfigs.isEmpty()
+                    && mMinSdkVersion < V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT) {
+                throw new IllegalArgumentException(
+                        "Signing with only a hybrid signer config requires a minimum SDK version"
+                                + " of at least "
+                                + V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT);
+            }
             setEnabledSignatureSchemes();
             setTargetedSignerConfigs();
 

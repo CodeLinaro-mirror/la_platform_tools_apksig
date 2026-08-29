@@ -304,6 +304,13 @@ public class ApkSigner {
                 // Need to extract minSdkVersion from the APK's AndroidManifest.xml
                 minSdkVersion = getMinSdkVersionFromApk(inputCdRecords, inputApkLfhSection);
             }
+            if (mSignerConfigs.isEmpty()
+                    && minSdkVersion < V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT) {
+                throw new IllegalArgumentException(
+                        "Signing with only a hybrid signer config requires a minimum SDK version"
+                                + " of at least "
+                                + V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT);
+            }
             List<DefaultApkSignerEngine.SignerConfig> engineSignerConfigs =
                     new ArrayList<>(mSignerConfigs.size());
             for (SignerConfig signerConfig : mSignerConfigs) {
@@ -1455,9 +1462,6 @@ public class ApkSigner {
          * control over low-level details of signing is desired.
          */
         public Builder(List<SignerConfig> signerConfigs) {
-            if (signerConfigs.isEmpty()) {
-                throw new IllegalArgumentException("At least one signer config must be provided");
-            }
             if (signerConfigs.size() > 1) {
                 // APK Signature Scheme v3 only supports single signer, unless a
                 // SigningCertificateLineage is provided, in which case this will be reset to true,
@@ -1934,6 +1938,21 @@ public class ApkSigner {
          * this builder.
          */
         public ApkSigner build() {
+            if (mSignerEngine == null) {
+                if (mSignerConfigs.isEmpty() && mHybridSignerConfig == null) {
+                    throw new IllegalArgumentException(
+                            "At least one signer config must be provided");
+                }
+                if (mMinSdkVersion != null
+                        && mSignerConfigs.isEmpty()
+                        && mMinSdkVersion < V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT) {
+                    throw new IllegalArgumentException(
+                            "Signing with only a hybrid signer config requires a minimum SDK"
+                                + " version of at least "
+                                    + V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT);
+                }
+            }
+
             if (mV3SigningExplicitlyDisabled && mV3SigningExplicitlyEnabled) {
                 throw new IllegalStateException(
                         "Builder configured to both enable and disable APK "

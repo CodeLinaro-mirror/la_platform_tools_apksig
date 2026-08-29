@@ -237,6 +237,9 @@ public class ApkVerifier {
                                     .verify();
                     foundApkSigSchemeIds.add(VERSION_APK_SIGNATURE_SCHEME_V32);
                     result.mergeFrom(v32Result);
+                    signatureSchemeApkContentDigests.put(
+                            VERSION_APK_SIGNATURE_SCHEME_V32,
+                            getApkContentDigestsFromSigningSchemeResult(v32Result));
                     // If a v3.2 hybrid signer was successfully verified from the APK, then get the
                     // min SDK version for the block to verify the stripping protection in the
                     // subsequent V3 checks.
@@ -336,7 +339,8 @@ public class ApkVerifier {
             // no APK Signature Scheme v3 (or newer scheme) signatures were found.
             if (mVerifyAllSignatures
                     || minSdkVersion < AndroidSdkVersion.P
-                    || foundApkSigSchemeIds.isEmpty()) {
+                    || !isAnySignatureSchemeSupportedForMinSdkVersion(
+                            foundApkSigSchemeIds, minSdkVersion)) {
                 try {
                     ApkSigningBlockUtils.Result v2Result =
                             V2SchemeVerifier.verify(
@@ -393,13 +397,16 @@ public class ApkVerifier {
         List<CentralDirectoryRecord> cdRecords =
                 V1SchemeVerifier.parseZipCentralDirectory(apk, zipSections);
 
+        boolean v1Required =
+                (minSdkVersion < AndroidSdkVersion.N)
+                        || !isAnySignatureSchemeSupportedForMinSdkVersion(
+                                foundApkSigSchemeIds, minSdkVersion);
+
         // Attempt to verify the APK using JAR signing if necessary. Platforms prior to Android N
         // ignore APK Signature Scheme v2 signatures and always attempt to verify JAR signatures.
         // Android N onwards verifies JAR signatures only if no APK Signature Scheme v2 (or newer
         // scheme) signatures were found.
-        if (mVerifyAllSignatures
-                || minSdkVersion < AndroidSdkVersion.N
-                || foundApkSigSchemeIds.isEmpty()) {
+        if (mVerifyAllSignatures || v1Required) {
             V1SchemeVerifier.Result v1Result =
                     V1SchemeVerifier.verify(
                             apk,
@@ -423,8 +430,6 @@ public class ApkVerifier {
                     }
                 }
             }
-            boolean v1Required =
-                    (minSdkVersion < AndroidSdkVersion.N) || foundApkSigSchemeIds.isEmpty();
             if (v1Missing && !v1Required) {
                 // If the v1 signature is missing but not required, then the caller only wanted
                 // to verify all signatures present in the APK; since it won't cause signature
@@ -675,12 +680,15 @@ public class ApkVerifier {
                         // Allow this case to fall through to the next as a signature satisfying a
                         // later scheme version will also satisfy this requirement.
                     case VERSION_APK_SIGNATURE_SCHEME_V3:
-                        if (result.isVerifiedUsingV3Scheme() || result.isVerifiedUsingV31Scheme()) {
+                        if (result.isVerifiedUsingV3Scheme()
+                                || result.isVerifiedUsingV31Scheme()
+                                || result.isVerifiedUsingV32Scheme()) {
                             break;
                         }
                         result.addError(Issue.MIN_SIG_SCHEME_FOR_TARGET_SDK_NOT_MET,
                                 targetSdkVersion,
                                 minSchemeVersion);
+
                 }
             }
         }
@@ -691,7 +699,10 @@ public class ApkVerifier {
 
         // Verified
         result.setVerified();
-        if (result.isVerifiedUsingV31Scheme()) {
+        if (result.isVerifiedUsingV32Scheme()) {
+            Result.V32SchemeSignerInfo v32Signer = result.getV32SchemeSigner();
+            result.addSignerCertificate(v32Signer.getPqcSignerInfo().getCertificate());
+        } else if (result.isVerifiedUsingV31Scheme()) {
             List<Result.V3SchemeSignerInfo> v31Signers = result.getV31SchemeSigners();
             result.addSignerCertificate(v31Signers.get(v31Signers.size() - 1).getCertificate());
         } else if (result.isVerifiedUsingV3Scheme()) {
@@ -1337,6 +1348,41 @@ public class ApkVerifier {
             return VERSION_APK_SIGNATURE_SCHEME_V2;
         }
         return VERSION_JAR_SIGNATURE_SCHEME;
+    }
+
+    /**
+     * Returns the minimum Android platform SDK version that supports the specified {@code
+     * signatureSchemeVersion}.
+     */
+    private static int getMinimumSupportedSdkVersionForScheme(int signatureSchemeVersion) {
+        switch (signatureSchemeVersion) {
+            case VERSION_JAR_SIGNATURE_SCHEME:
+                return 1;
+            case VERSION_APK_SIGNATURE_SCHEME_V2:
+                return AndroidSdkVersion.N;
+            case VERSION_APK_SIGNATURE_SCHEME_V3:
+                return AndroidSdkVersion.P;
+            case VERSION_APK_SIGNATURE_SCHEME_V31:
+                return MIN_SDK_WITH_V31_SUPPORT;
+            case VERSION_APK_SIGNATURE_SCHEME_V32:
+                return MIN_SDK_WITH_V32_SUPPORT;
+            default:
+                return Integer.MAX_VALUE;
+        }
+    }
+
+    /**
+     * Returns whether any of the specified {@code foundSchemeIds} is supported by a platform
+     * version that is less than or equal to {@code minSdkVersion}.
+     */
+    private static boolean isAnySignatureSchemeSupportedForMinSdkVersion(
+            Set<Integer> foundSchemeIds, int minSdkVersion) {
+        for (int schemeId : foundSchemeIds) {
+            if (getMinimumSupportedSdkVersionForScheme(schemeId) <= minSdkVersion) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -2999,6 +3045,18 @@ public class ApkVerifier {
                         + " Expected: <%2$s>, actual: <%3$s>"),
 
         /**
+         * The APK contains a v2 signature scheme block with a PQC signer. Single PQC signers are
+         * not supported by all versions of the platform to which the signer could apply.
+         *
+         * <ul>
+         *   <li>Parameter 1: Key algorithm of the PQC signer ({@code String})
+         * </ul>
+         */
+        V2_SIG_UNSUPPORTED_PQC_ALGORITHM(
+                "The v2 signature scheme block contains an unsupported post-quantum (PQC) signer"
+                        + " (%1$s)"),
+
+        /**
          * Failed to parse the list of signers contained in the APK Signature Scheme v3 signature.
          */
         V3_SIG_MALFORMED_SIGNERS("Malformed list of signers"),
@@ -3269,6 +3327,20 @@ public class ApkVerifier {
                 + " using APK Signature Scheme v3 are not all a part of the same overall lineage."),
 
         /**
+         * The APK contains a v3.0 or v3.1 signing block with a post-quantum (PQC) signer.
+         * Standalone PQC signers are not supported by all versions of the platform to which the
+         * signer could apply
+         *
+         * <ul>
+         *   <li>Parameter 1: Version of signing block with PQC signer ({@code String})
+         *   <li>Parameter 2: Key algorithm of the PQC signer ({@code String})
+         * </ul>
+         */
+        V3_PQC_SIGNER_NOT_SUPPORTED(
+                "The v%1$s signature scheme block contains a post-quantum (PQC) signer (%2$s); "
+                        + "PQC signers are only supported in the v3.2 hybrid block"),
+
+        /**
          * The v3 stripping protection attribute for rotation is present, but a v3.1 signing block
          * was not found.
          *
@@ -3443,12 +3515,12 @@ public class ApkVerifier {
                         + " version %2$d, but the v3.2 block targets through SDK version %3$d"),
 
         /**
-         * The v3 / v3.1 stripping protection attriute for the hybrid block is present, but a v3.2
-         * signing lock was not found.
+         * The v3 / v3.1 stripping protection attribute for the hybrid block is present, but a v3.2
+         * signing block was not found.
          *
          * <ul>
-         * <li>Parameter 1: Version of signing block with hybrid attribute ({@code String})
-         * <li>Parameter 2: min SDK version supporting hybrid from attribute ({@code int})
+         *   <li>Parameter 1: Version of signing block with hybrid attribute ({@code String})
+         *   <li>Parameter 2: min SDK version supporting hybrid from attribute ({@code int})
          * </ul>
          */
         V32_BLOCK_MISSING(

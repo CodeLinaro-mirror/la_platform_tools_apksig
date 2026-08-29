@@ -46,6 +46,14 @@ public class Constants {
      */
     public static final short LIBRARY_PAGE_ALIGNMENT_BYTES = 16384;
 
+    /**
+     * Minimum SDK version supporting standalone post-quantum cryptography signers in the v2, v3.0,
+     * or V3.1 signing blocks. Currently standalone PQC signers are not supported by the platform,
+     * (only the V3.2 hybrid scheme is supported), so this is set to {@link Integer#MAX_VALUE} until
+     * a future platform release introduces support.
+     */
+    public static final int MIN_SDK_WITH_SINGLE_PQC_SUPPORT = Integer.MAX_VALUE;
+
     public static final String MANIFEST_ENTRY_NAME = V1SchemeConstants.MANIFEST_ENTRY_NAME;
 
     public static final int APK_SIGNATURE_SCHEME_V2_BLOCK_ID =

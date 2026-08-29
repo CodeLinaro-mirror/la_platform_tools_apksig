@@ -19,6 +19,7 @@ package com.android.apksig.internal.apk.v2;
 import static com.android.apksig.Constants.MAX_APK_SIGNERS;
 
 import com.android.apksig.ApkVerifier.Issue;
+import com.android.apksig.Constants;
 import com.android.apksig.apk.ApkFormatException;
 import com.android.apksig.apk.ApkUtils;
 import com.android.apksig.internal.apk.ApkSigningBlockUtils;
@@ -26,10 +27,11 @@ import com.android.apksig.internal.apk.ContentDigestAlgorithm;
 import com.android.apksig.internal.apk.SignatureAlgorithm;
 import com.android.apksig.internal.apk.SignatureInfo;
 import com.android.apksig.internal.util.ByteBufferUtils;
-import com.android.apksig.internal.util.X509CertificateUtils;
 import com.android.apksig.internal.util.GuaranteedEncodedFormX509Certificate;
+import com.android.apksig.internal.util.X509CertificateUtils;
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.RunnablesExecutor;
+
 import java.io.IOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
@@ -385,6 +387,13 @@ public abstract class V2SchemeVerifier {
                     Issue.V2_SIG_PUBLIC_KEY_MISMATCH_BETWEEN_CERTIFICATE_AND_SIGNATURES_RECORD,
                     ApkSigningBlockUtils.toHex(certificatePublicKeyBytes),
                     ApkSigningBlockUtils.toHex(publicKeyBytes));
+            return;
+        }
+
+        if (minSdkVersion < Constants.MIN_SDK_WITH_SINGLE_PQC_SUPPORT
+                && ApkSigningBlockUtils.isPqcSigner(result.certs)) {
+            String keyAlgorithm = mainCertificate.getPublicKey().getAlgorithm();
+            result.addError(Issue.V2_SIG_UNSUPPORTED_PQC_ALGORITHM, keyAlgorithm);
             return;
         }
 
