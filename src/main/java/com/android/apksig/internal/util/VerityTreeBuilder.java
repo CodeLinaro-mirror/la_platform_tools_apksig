@@ -34,6 +34,7 @@ import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * VerityTreeBuilder is used to generate the root hash of verity tree built from the input file.
@@ -225,8 +226,8 @@ public class VerityTreeBuilder implements AutoCloseable {
         final byte[] hashes = new byte[Math.multiplyExact(chunks, digestSize)];
 
         Phaser tasks = new Phaser(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
 
-        // Reading the input file as fast as we can.
         final long maxReadSize = ioSizeChunks * CHUNK_SIZE;
 
         long readOffset = 0;
@@ -236,21 +237,32 @@ public class VerityTreeBuilder implements AutoCloseable {
             final int readSize = (int) (readLimit - readOffset);
             final int bufferSizeChunks = (int) divideRoundup(readSize, CHUNK_SIZE);
 
-            // Overllocating to zero-pad last chunk.
-            // With 4MiB block size, 32 threads and 4 queue size we might allocate up to 144MiB.
-            final ByteBuffer buffer = ByteBuffer.allocate(bufferSizeChunks * CHUNK_SIZE);
-            dataSource.copyTo(readOffset, readSize, buffer);
-            buffer.rewind();
-
+            final long taskReadOffset = readOffset;
             final int readChunkIndex = startChunkIndex;
             Runnable task = () -> {
-                final MessageDigest md = cloneMessageDigest();
-                for (int offset = 0, finish = buffer.capacity(), chunkIndex = readChunkIndex;
-                        offset < finish; offset += CHUNK_SIZE, ++chunkIndex) {
-                    ByteBuffer chunk = slice(buffer, offset, offset + CHUNK_SIZE);
-                    saltedDigest(md, chunk, hashes, chunkIndex * digestSize);
+                try {
+                    // Reading within the task parallelizes I/O, and avoids copying the data when
+                    // the data source is backed by a ByteBuffer (e.g. a memory-mapped file).
+                    ByteBuffer buffer = dataSource.getByteBuffer(taskReadOffset, readSize);
+                    final MessageDigest md = cloneMessageDigest();
+                    for (int offset = 0, chunkIndex = readChunkIndex; offset < readSize;
+                            offset += CHUNK_SIZE, ++chunkIndex) {
+                        ByteBuffer chunk =
+                                slice(buffer, offset, Math.min(offset + CHUNK_SIZE, readSize));
+                        if (chunk.remaining() < CHUNK_SIZE) {
+                            // Zero-pad the last chunk.
+                            ByteBuffer paddedChunk = ByteBuffer.allocate(CHUNK_SIZE);
+                            paddedChunk.put(chunk);
+                            paddedChunk.rewind();
+                            chunk = paddedChunk;
+                        }
+                        saltedDigest(md, chunk, hashes, chunkIndex * digestSize);
+                    }
+                } catch (Throwable e) {
+                    failure.compareAndSet(null, e);
+                } finally {
+                    tasks.arriveAndDeregister();
                 }
-                tasks.arriveAndDeregister();
             };
             tasks.register();
             mExecutor.execute(task);
@@ -261,6 +273,13 @@ public class VerityTreeBuilder implements AutoCloseable {
 
         // Waiting for the tasks to complete.
         tasks.arriveAndAwaitAdvance();
+        Throwable error = failure.get();
+        if (error instanceof Error) {
+            throw (Error) error;
+        }
+        if (error != null) {
+            throw new IOException("Failed to digest data", error);
+        }
 
         dataSink.consume(hashes, 0, hashes.length);
     }

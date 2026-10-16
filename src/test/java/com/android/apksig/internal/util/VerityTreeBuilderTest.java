@@ -28,9 +28,13 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.Random;
 
 
 /** Unit tests for {@link VerityTreeBuilder}. */
@@ -56,6 +60,39 @@ public final class VerityTreeBuilderTest {
                 "1934793602f5e0b8c7aa7ed7e7acb42dca579ed11d8ac5ff9bb6d346f4222bd5");
         expectRootHash("random-data-525000-bytes", new byte[] { 0x23 },
                 "f63b718c01f569386d7de2e813d7b1e452322c638fb240af3ef01c2e6d317ee8");
+    }
+
+    @Test public void rootHashMatchesReference_whenDataSpansMultipleReads() throws Exception {
+        // Larger than a single read of 1024 pages, and not page-aligned.
+        byte[] input = new byte[9 * 1024 * 1024 + 123];
+        new Random(1).nextBytes(input);
+        byte[] salt = new byte[] { 0x42 };
+        try (VerityTreeBuilder builder = new VerityTreeBuilder(salt)) {
+            byte[] rootHash = builder.generateVerityTreeRootHash(
+                    DataSources.asDataSource(ByteBuffer.wrap(input)));
+            assertEquals(HexEncoding.encode(referenceRootHash(input, salt)),
+                    HexEncoding.encode(rootHash));
+        }
+    }
+
+    /** Straightforward single-threaded implementation of the verity tree root hash. */
+    private static byte[] referenceRootHash(byte[] data, byte[] salt) throws Exception {
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        while (true) {
+            ByteArrayOutputStream level = new ByteArrayOutputStream();
+            for (int offset = 0; offset < data.length; offset += 4096) {
+                md.update(salt);
+                // Arrays.copyOfRange() zero-pads the last page.
+                md.update(Arrays.copyOfRange(data, offset, offset + 4096));
+                level.write(md.digest());
+            }
+            data = level.toByteArray();
+            if (data.length <= 4096) {
+                md.update(salt);
+                md.update(Arrays.copyOf(data, 4096));
+                return md.digest();
+            }
+        }
     }
 
     private static void expectRootHash(String inputResource, byte[] salt, String expectedRootHash)
