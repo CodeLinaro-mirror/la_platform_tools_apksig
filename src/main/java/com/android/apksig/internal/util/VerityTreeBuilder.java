@@ -26,6 +26,7 @@ import com.android.apksig.util.DataSources;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.security.DigestException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -220,7 +221,8 @@ public class VerityTreeBuilder implements AutoCloseable {
         /** Single IO operation size, in chunks. */
         final int ioSizeChunks = MAX_PREFETCH_CHUNKS;
 
-        final byte[][] hashes = new byte[chunks][];
+        final int digestSize = mMd.getDigestLength();
+        final byte[] hashes = new byte[Math.multiplyExact(chunks, digestSize)];
 
         Phaser tasks = new Phaser(1);
 
@@ -246,7 +248,7 @@ public class VerityTreeBuilder implements AutoCloseable {
                 for (int offset = 0, finish = buffer.capacity(), chunkIndex = readChunkIndex;
                         offset < finish; offset += CHUNK_SIZE, ++chunkIndex) {
                     ByteBuffer chunk = slice(buffer, offset, offset + CHUNK_SIZE);
-                    hashes[chunkIndex] = saltedDigest(md, chunk);
+                    saltedDigest(md, chunk, hashes, chunkIndex * digestSize);
                 }
                 tasks.arriveAndDeregister();
             };
@@ -260,10 +262,7 @@ public class VerityTreeBuilder implements AutoCloseable {
         // Waiting for the tasks to complete.
         tasks.arriveAndAwaitAdvance();
 
-        // Streaming hashes back.
-        for (byte[] hash : hashes) {
-            dataSink.consume(hash, 0, hash.length);
-        }
+        dataSink.consume(hashes, 0, hashes.length);
     }
 
     /** Returns the digest of data with salt prepended. */
@@ -272,12 +271,23 @@ public class VerityTreeBuilder implements AutoCloseable {
     }
 
     private byte[] saltedDigest(MessageDigest md, ByteBuffer data) {
+        byte[] digest = new byte[md.getDigestLength()];
+        saltedDigest(md, data, digest, 0);
+        return digest;
+    }
+
+    /** Writes the digest of data with salt prepended into {@code out} at {@code outOffset}. */
+    private void saltedDigest(MessageDigest md, ByteBuffer data, byte[] out, int outOffset) {
         md.reset();
         if (mSalt != null) {
             md.update(mSalt);
         }
         md.update(data);
-        return md.digest();
+        try {
+            md.digest(out, outOffset, md.getDigestLength());
+        } catch (DigestException e) {
+            throw new IllegalStateException("Failed to compute digest", e);
+        }
     }
 
     /** Divides a number and round up to the closest integer. */
