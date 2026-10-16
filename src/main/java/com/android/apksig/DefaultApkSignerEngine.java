@@ -1410,7 +1410,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         }
         try {
             V4SchemeSigner.SignerConfig v4SignerConfig = createV4SignerConfig();
-            V4SchemeSigner.generateV4Signature(dataSource, v4SignerConfig, outputFile);
+            V4SchemeSigner.generateV4Signature(mExecutor, dataSource, v4SignerConfig, outputFile);
         } catch (InvalidKeyException | IOException | NoSuchAlgorithmException e) {
             if (ignoreFailures) {
                 return;
@@ -1428,7 +1428,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         try {
             V4SchemeSigner.SignerConfig v4SignerConfig = createV4SignerConfig();
             Pair<V4Signature, byte[]> pair =
-                    V4SchemeSigner.generateV4Signature(dataSource, v4SignerConfig);
+                    V4SchemeSigner.generateV4Signature(mExecutor, dataSource, v4SignerConfig);
             pair.getFirst().writeTo(sigOutput);
             return pair.getSecond();
         } catch (InvalidKeyException | IOException | NoSuchAlgorithmException e) {

@@ -34,6 +34,7 @@ import com.android.apksig.internal.apk.v3.V3SchemeSigner;
 import com.android.apksig.internal.apk.v3.V3SchemeVerifier;
 import com.android.apksig.internal.util.Pair;
 import com.android.apksig.util.DataSource;
+import com.android.apksig.util.RunnablesExecutor;
 import com.android.apksig.zip.ZipFormatException;
 
 import java.io.File;
@@ -116,9 +117,10 @@ public abstract class V4SchemeSigner {
      * output file.
      */
     public static void generateV4Signature(
-        DataSource apkContent, SignerConfig signerConfig, File outputFile)
+        RunnablesExecutor executor, DataSource apkContent, SignerConfig signerConfig,
+        File outputFile)
         throws IOException, InvalidKeyException, NoSuchAlgorithmException {
-      Pair<V4Signature, byte[]> pair = generateV4Signature(apkContent, signerConfig);
+      Pair<V4Signature, byte[]> pair = generateV4Signature(executor, apkContent, signerConfig);
       try (final OutputStream output = new FileOutputStream(outputFile)) {
         pair.getFirst().writeTo(output);
         V4Signature.writeBytes(output, pair.getSecond());
@@ -130,6 +132,7 @@ public abstract class V4SchemeSigner {
 
     /** Generate v4 signature and hash tree for a given APK. */
     public static Pair<V4Signature, byte[]> generateV4Signature(
+            RunnablesExecutor executor,
             DataSource apkContent,
             SignerConfig signerConfig)
             throws IOException, InvalidKeyException, NoSuchAlgorithmException {
@@ -146,7 +149,7 @@ public abstract class V4SchemeSigner {
 
         // Obtaining the merkle tree and the root hash in verity format.
         ApkSigningBlockUtils.VerityTreeAndDigest verityContentDigestInfo =
-                ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(apkContent);
+                ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(executor, apkContent);
 
         final ContentDigestAlgorithm verityContentDigestAlgorithm =
                 verityContentDigestInfo.contentDigestAlgorithm;

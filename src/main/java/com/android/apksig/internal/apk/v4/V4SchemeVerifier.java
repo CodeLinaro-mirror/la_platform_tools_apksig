@@ -26,6 +26,7 @@ import com.android.apksig.internal.apk.SignatureAlgorithm;
 import com.android.apksig.internal.util.GuaranteedEncodedFormX509Certificate;
 import com.android.apksig.internal.util.X509CertificateUtils;
 import com.android.apksig.util.DataSource;
+import com.android.apksig.util.RunnablesExecutor;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -238,7 +239,8 @@ public abstract class V4SchemeVerifier {
             ApkSigningBlockUtils.Result.SignerInfo signerInfo, byte[] expectedDigest,
             byte[] expectedTree) throws IOException, NoSuchAlgorithmException {
         ApkSigningBlockUtils.VerityTreeAndDigest actualContentDigestInfo =
-                ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(apkContent);
+                ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(
+                        RunnablesExecutor.MULTI_THREADED, apkContent);
 
         ContentDigestAlgorithm algorithm = actualContentDigestInfo.contentDigestAlgorithm;
         final byte[] actualDigest = actualContentDigestInfo.rootHash;

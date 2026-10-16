@@ -19,10 +19,12 @@ package com.android.apksig.internal.util;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static junit.framework.TestCase.assertEquals;
 import static junit.framework.TestCase.assertNotNull;
+import static junit.framework.TestCase.assertTrue;
 import static junit.framework.TestCase.fail;
 
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.DataSources;
+import com.android.apksig.util.RunnablesExecutor;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -35,6 +37,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
 
 
 /** Unit tests for {@link VerityTreeBuilder}. */
@@ -73,6 +76,24 @@ public final class VerityTreeBuilderTest {
             assertEquals(HexEncoding.encode(referenceRootHash(input, salt)),
                     HexEncoding.encode(rootHash));
         }
+    }
+
+    @Test public void rootHashUsesProvidedExecutor() throws Exception {
+        byte[] input = new byte[9 * 1024 * 1024 + 123];
+        new Random(2).nextBytes(input);
+        byte[] salt = new byte[] { 0x43 };
+        AtomicInteger executions = new AtomicInteger();
+        RunnablesExecutor executor = provider -> {
+            executions.incrementAndGet();
+            RunnablesExecutor.SINGLE_THREADED.execute(provider);
+        };
+        try (VerityTreeBuilder builder = new VerityTreeBuilder(salt, executor)) {
+            byte[] rootHash = builder.generateVerityTreeRootHash(
+                    DataSources.asDataSource(ByteBuffer.wrap(input)));
+            assertEquals(HexEncoding.encode(referenceRootHash(input, salt)),
+                    HexEncoding.encode(rootHash));
+        }
+        assertTrue(executions.get() > 0);
     }
 
     /** Straightforward single-threaded implementation of the verity tree root hash. */

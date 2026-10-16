@@ -302,7 +302,7 @@ public class ApkSigningBlockUtils {
                 contentDigests);
 
         if (digestAlgorithms.contains(VERITY_CHUNKED_SHA256)) {
-            computeApkVerityDigest(beforeCentralDir, centralDir, eocd, contentDigests);
+            computeApkVerityDigest(executor, beforeCentralDir, centralDir, eocd, contentDigests);
         }
         return contentDigests;
     }
@@ -619,13 +619,14 @@ public class ApkSigningBlockUtils {
     }
 
     @SuppressWarnings("ByteBufferBackingArray")
-    private static void computeApkVerityDigest(DataSource beforeCentralDir, DataSource centralDir,
-            DataSource eocd, Map<ContentDigestAlgorithm, byte[]> outputContentDigests)
+    private static void computeApkVerityDigest(RunnablesExecutor executor,
+            DataSource beforeCentralDir, DataSource centralDir, DataSource eocd,
+            Map<ContentDigestAlgorithm, byte[]> outputContentDigests)
             throws IOException, NoSuchAlgorithmException {
         ByteBuffer encoded = createVerityDigestBuffer(true);
         // Use 0s as salt for now.  This also needs to be consistent in the fsverify header for
         // kernel to use.
-        try (VerityTreeBuilder builder = new VerityTreeBuilder(new byte[8])) {
+        try (VerityTreeBuilder builder = new VerityTreeBuilder(new byte[8], executor)) {
             byte[] rootHash = builder.generateVerityTreeRootHash(beforeCentralDir, centralDir,
                     eocd);
             encoded.put(rootHash);
@@ -663,12 +664,13 @@ public class ApkSigningBlockUtils {
     }
 
     @SuppressWarnings("ByteBufferBackingArray")
-    public static VerityTreeAndDigest computeChunkVerityTreeAndDigest(DataSource dataSource)
+    public static VerityTreeAndDigest computeChunkVerityTreeAndDigest(
+            RunnablesExecutor executor, DataSource dataSource)
             throws IOException, NoSuchAlgorithmException {
         ByteBuffer encoded = createVerityDigestBuffer(false);
         // Use 0s as salt for now.  This also needs to be consistent in the fsverify header for
         // kernel to use.
-        try (VerityTreeBuilder builder = new VerityTreeBuilder(null)) {
+        try (VerityTreeBuilder builder = new VerityTreeBuilder(null, executor)) {
             ByteBuffer tree = builder.generateVerityTree(dataSource);
             byte[] rootHash = builder.getRootHashFromTree(tree);
             encoded.put(rootHash);
