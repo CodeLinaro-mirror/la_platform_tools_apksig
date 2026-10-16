@@ -91,6 +91,18 @@ public class ApkSigningBlockUtilsTest {
     }
 
     @Test
+    public void testNewVersionMatchesOld_withDirectByteBuffer() throws Exception {
+        // Like a memory-mapped APK, from which chunks are hashed without being copied.
+        ByteBuffer buffer = ByteBuffer.allocateDirect(3 * 1024 * 1024 + 12345);
+        for (int i = 0; i < buffer.capacity(); ++i) {
+            buffer.put(i, (byte) (i % BASE));
+        }
+        dataSource = new DataSource[] {DataSources.asDataSource(buffer)};
+
+        testNewVersionMatchesOld();
+    }
+
+    @Test
     public void testMultithreadedVersionMatchesSinglethreaded() throws Exception {
         Map<ContentDigestAlgorithm, byte[]> outputContentDigests =
                 new EnumMap<>(ContentDigestAlgorithm.class);

@@ -592,15 +592,15 @@ public class ApkSigningBlockUtils {
                     CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES);
 
             final int size = (int)remainingSize;
-            final ByteBuffer buffer = ByteBuffer.allocate(size);
+            // getByteBuffer() avoids copying the data when the DataSource is backed by a
+            // ByteBuffer (e.g. a memory-mapped file).
+            final ByteBuffer buffer;
             try {
-                dataSources[dataSourceIndex].copyTo(
-                        dataSourceChunkOffset * CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES, size,
-                        buffer);
+                buffer = dataSources[dataSourceIndex].getByteBuffer(
+                        dataSourceChunkOffset * CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES, size);
             } catch (IOException e) {
                 throw new IllegalStateException("Failed to read chunk", e);
             }
-            buffer.rewind();
 
             return new Chunk(index, buffer, size);
         }
