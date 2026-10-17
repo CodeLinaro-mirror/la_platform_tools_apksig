@@ -34,11 +34,13 @@ import com.android.apksig.apk.ApkUtils;
 import com.android.apksig.internal.apk.ApkSigningBlockUtils;
 import com.android.apksig.internal.apk.ContentDigestAlgorithm;
 import com.android.apksig.internal.apk.SignatureAlgorithm;
+import com.android.apksig.internal.apk.SignatureInfo;
 import com.android.apksig.internal.apk.stamp.V2SourceStampSigner;
 import com.android.apksig.internal.apk.v1.DigestAlgorithm;
 import com.android.apksig.internal.apk.v1.V1SchemeConstants;
 import com.android.apksig.internal.apk.v1.V1SchemeSigner;
 import com.android.apksig.internal.apk.v1.V1SchemeVerifier;
+import com.android.apksig.internal.apk.v2.V2SchemeConstants;
 import com.android.apksig.internal.apk.v2.V2SchemeSigner;
 import com.android.apksig.internal.apk.v3.V3SchemeConstants;
 import com.android.apksig.internal.apk.v3.V3SchemeSigner;
@@ -52,6 +54,7 @@ import com.android.apksig.util.DataSink;
 import com.android.apksig.util.DataSinks;
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.RunnablesExecutor;
+import com.android.apksig.zip.ZipFormatException;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -103,6 +106,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
     private final boolean mV1SigningEnabled;
     private final boolean mV2SigningEnabled;
     private final boolean mV3SigningEnabled;
+    private final boolean mV4SigningEnabled;
     private final boolean mVerityEnabled;
     private final boolean mDebuggableApkPermitted;
     private final boolean mOtherSignersSignaturesPreserved;
@@ -176,6 +180,12 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
     private RunnablesExecutor mExecutor = RunnablesExecutor.MULTI_THREADED;
 
     /**
+     * APK Signature Scheme v4 Merkle tree leaves computed along with the emitted v2 signature, or
+     * {@code null} if v4 signing is disabled or the v2 signature hasn't been emitted.
+     */
+    private PrecomputedV4LeafHashes mPrecomputedV4LeafHashes;
+
+    /**
      * A Set of block IDs to be discarded when requesting to preserve the original signatures.
      */
     private static final Set<Integer> DISCARDED_SIGNATURE_BLOCK_IDS;
@@ -201,6 +211,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
             boolean v1SigningEnabled,
             boolean v2SigningEnabled,
             boolean v3SigningEnabled,
+            boolean v4SigningEnabled,
             boolean verityEnabled,
             boolean debuggableApkPermitted,
             boolean otherSignersSignaturesPreserved,
@@ -218,6 +229,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         boolean shouldEnableV1 = v1SigningEnabled && hasBaseSigners;
         mV2SigningEnabled = v2SigningEnabled && hasBaseSigners;
         mV3SigningEnabled = v3SigningEnabled;
+        mV4SigningEnabled = v4SigningEnabled;
         mVerityEnabled = verityEnabled;
         mV2SignaturePending = mV2SigningEnabled;
         mV3SignaturePending = v3SigningEnabled;
@@ -1247,6 +1259,9 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
             invalidateV2Signature();
             List<ApkSigningBlockUtils.SignerConfig> v2SignerConfigs =
                     createV2SignerConfigs(apkSigningBlockPaddingSupported);
+            byte[] v4LeafHashes = mV4SigningEnabled
+                    ? ApkSigningBlockUtils.newVerityLeafHashes(beforeCentralDir.size())
+                    : null;
             v2SigningSchemeBlockAndDigests =
                     V2SchemeSigner.generateApkSignatureSchemeV2Block(
                             mExecutor,
@@ -1255,8 +1270,15 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
                             eocd,
                             v2SignerConfigs,
                             mV3SigningEnabled,
-                            mOtherSignersSignaturesPreserved ? mPreservedV2Signers : null);
+                            mOtherSignersSignaturesPreserved ? mPreservedV2Signers : null,
+                            v4LeafHashes);
             signingSchemeBlocks.add(v2SigningSchemeBlockAndDigests.signingSchemeBlock);
+            if (v4LeafHashes != null) {
+                mPrecomputedV4LeafHashes = new PrecomputedV4LeafHashes(
+                        v4LeafHashes,
+                        beforeCentralDir.size(),
+                        v2SigningSchemeBlockAndDigests.signingSchemeBlock.getFirst());
+            }
         }
         if (mV3SigningEnabled) {
             invalidateV3Signature();
@@ -1410,7 +1432,8 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         }
         try {
             V4SchemeSigner.SignerConfig v4SignerConfig = createV4SignerConfig();
-            V4SchemeSigner.generateV4Signature(mExecutor, dataSource, v4SignerConfig, outputFile);
+            V4SchemeSigner.generateV4Signature(mExecutor, dataSource, v4SignerConfig, outputFile,
+                    getPrecomputedV4LeafHashes(dataSource));
         } catch (InvalidKeyException | IOException | NoSuchAlgorithmException e) {
             if (ignoreFailures) {
                 return;
@@ -1428,12 +1451,43 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         try {
             V4SchemeSigner.SignerConfig v4SignerConfig = createV4SignerConfig();
             Pair<V4Signature, byte[]> pair =
-                    V4SchemeSigner.generateV4Signature(mExecutor, dataSource, v4SignerConfig);
+                    V4SchemeSigner.generateV4Signature(mExecutor, dataSource, v4SignerConfig,
+                            getPrecomputedV4LeafHashes(dataSource));
             pair.getFirst().writeTo(sigOutput);
             return pair.getSecond();
         } catch (InvalidKeyException | IOException | NoSuchAlgorithmException e) {
             throw new SignatureException("V4 signing failed", e);
         }
+    }
+
+    /**
+     * Returns the APK Signature Scheme v4 Merkle tree leaves computed along with the emitted v2
+     * signature, or {@code null} if there are none or {@code apk} is not the APK they were computed
+     * for: the leaves are only valid if {@code apk} contains the emitted v2 signature, at the
+     * offset where it was emitted.
+     */
+    private byte[] getPrecomputedV4LeafHashes(DataSource apk) {
+        PrecomputedV4LeafHashes precomputed = mPrecomputedV4LeafHashes;
+        if (precomputed == null) {
+            return null;
+        }
+        try {
+            SignatureInfo signatureInfo = ApkSigningBlockUtils.findSignature(
+                    apk,
+                    ApkUtils.findZipSections(apk),
+                    V2SchemeConstants.APK_SIGNATURE_SCHEME_V2_BLOCK_ID,
+                    null);
+            if (signatureInfo.apkSigningBlockOffset != precomputed.dataSize
+                    || !signatureInfo.signatureBlock.equals(
+                            ByteBuffer.wrap(precomputed.v2SignatureBlock))) {
+                return null;
+            }
+        } catch (ZipFormatException
+                | ApkSigningBlockUtils.SignatureNotFoundException
+                | IOException e) {
+            return null;
+        }
+        return precomputed.leafHashes;
     }
 
     @Override
@@ -1485,6 +1539,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         if (mV2SigningEnabled) {
             mV2SignaturePending = true;
             mAddSigningBlockRequest = null;
+            mPrecomputedV4LeafHashes = null;
         }
     }
 
@@ -1670,6 +1725,22 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         @Override
         public int getPaddingSizeBeforeApkSigningBlock() {
             return mPaddingBeforeApkSigningBlock;
+        }
+    }
+
+    /** APK Signature Scheme v4 Merkle tree leaves computed along with a v2 signature. */
+    private static class PrecomputedV4LeafHashes {
+        /** Leaves of the first {@code dataSize} bytes of the APK. */
+        private final byte[] leafHashes;
+        /** Size of the APK contents before the APK Signing Block, including padding. */
+        private final long dataSize;
+        /** APK Signature Scheme v2 block which was emitted along with the leaves. */
+        private final byte[] v2SignatureBlock;
+
+        private PrecomputedV4LeafHashes(byte[] leafHashes, long dataSize, byte[] v2SignatureBlock) {
+            this.leafHashes = leafHashes;
+            this.dataSize = dataSize;
+            this.v2SignatureBlock = v2SignatureBlock;
         }
     }
 
@@ -2130,6 +2201,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
         private boolean mV1SigningEnabled = true;
         private boolean mV2SigningEnabled = true;
         private boolean mV3SigningEnabled = true;
+        private boolean mV4SigningEnabled;
         private int mRotationMinSdkVersion = V3SchemeConstants.DEFAULT_ROTATION_MIN_SDK_VERSION;
         private boolean mRotationTargetsDevRelease = false;
         private boolean mVerityEnabled = false;
@@ -2435,6 +2507,7 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
                     mV1SigningEnabled,
                     mV2SigningEnabled,
                     mV3SigningEnabled,
+                    mV4SigningEnabled,
                     mVerityEnabled,
                     mDebuggableApkPermitted,
                     mOtherSignersSignaturesPreserved,
@@ -2519,6 +2592,19 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
          */
         public Builder setVerityEnabled(boolean enabled) {
             mVerityEnabled = enabled;
+            return this;
+        }
+
+        /**
+         * Sets whether {@link #signV4} will be called on the output APK. If so, the APK Signature
+         * Scheme v4 Merkle tree leaves of the APK contents before the APK Signing Block are
+         * computed in the same pass as the APK Signature Scheme v2 digests, rather than by
+         * reading the contents again in {@link #signV4}.
+         *
+         * <p>By default, this is disabled.
+         */
+        public Builder setV4SigningEnabled(boolean enabled) {
+            mV4SigningEnabled = enabled;
             return this;
         }
 

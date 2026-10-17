@@ -240,7 +240,7 @@ public class V3SchemeSigner {
             throws IOException, InvalidKeyException, NoSuchAlgorithmException, SignatureException {
         Pair<List<SignerConfig>, Map<ContentDigestAlgorithm, byte[]>> digestInfo =
                 ApkSigningBlockUtils.computeContentDigests(
-                        mExecutor, mBeforeCentralDir, mCentralDir, mEocd, mSignerConfigs);
+                        mExecutor, mBeforeCentralDir, mCentralDir, mEocd, mSignerConfigs, null);
         return new SigningSchemeBlockAndDigests(
                 generateApkSignatureSchemeV3Block(digestInfo.getSecond()), digestInfo.getSecond());
     }

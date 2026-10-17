@@ -108,7 +108,7 @@ public class VerityTreeBuilder implements AutoCloseable {
      * Returns the root hash of the verity tree built from the data source.
      */
     public byte[] generateVerityTreeRootHash(DataSource fileSource) throws IOException {
-        ByteBuffer verityBuffer = generateVerityTree(fileSource);
+        ByteBuffer verityBuffer = generateVerityTree(fileSource, null);
         return getRootHashFromTree(verityBuffer);
     }
 
@@ -124,8 +124,13 @@ public class VerityTreeBuilder implements AutoCloseable {
      *
      * The tree is currently stored only in memory and is never written out.  Nevertheless, it is
      * the actual verity tree format on disk, and is supposed to be re-generated on device.
+     *
+     * @param precomputedLeafHashes if not {@code null}, the digests of the first {@code
+     *     precomputedLeafHashes.length / digestSize} 4 KB blocks of {@code fileSource}, which are
+     *     used instead of computing them. They must have been computed with the same salt.
      */
-    public ByteBuffer generateVerityTree(DataSource fileSource) throws IOException {
+    public ByteBuffer generateVerityTree(DataSource fileSource, byte[] precomputedLeafHashes)
+            throws IOException {
         int digestSize = mMd.getDigestLength();
 
         // Calculate the summed area table of level size. In other word, this is the offset
@@ -141,7 +146,14 @@ public class VerityTreeBuilder implements AutoCloseable {
             DataSource src;
             if (i == levelOffset.length - 2) {
                 src = fileSource;
-                digestDataByChunks(src, middleBufferSink);
+                long precomputedSize = 0;
+                if (precomputedLeafHashes != null) {
+                    middleBufferSink.consume(
+                            precomputedLeafHashes, 0, precomputedLeafHashes.length);
+                    precomputedSize = (long) precomputedLeafHashes.length / digestSize * CHUNK_SIZE;
+                }
+                digestDataByChunks(
+                        src.slice(precomputedSize, src.size() - precomputedSize), middleBufferSink);
             } else {
                 src = DataSources.asDataSource(slice(verityBuffer.asReadOnlyBuffer(),
                         levelOffset[i + 1], levelOffset[i + 2]));

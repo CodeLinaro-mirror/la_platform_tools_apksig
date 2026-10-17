@@ -96,6 +96,23 @@ public final class VerityTreeBuilderTest {
         assertTrue(executions.get() > 0);
     }
 
+    @Test public void treeWithPrecomputedLeafHashesMatchesTreeWithout() throws Exception {
+        byte[] input = new byte[9 * 1024 * 1024 + 123];
+        new Random(3).nextBytes(input);
+        DataSource dataSource = DataSources.asDataSource(ByteBuffer.wrap(input));
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        // Not a multiple of the 1024 pages read at once, nor the whole input.
+        byte[] leafHashes = new byte[1500 * 32];
+        for (int i = 0; i < leafHashes.length / 32; i++) {
+            md.update(input, i * 4096, 4096);
+            md.digest(leafHashes, i * 32, 32);
+        }
+        try (VerityTreeBuilder builder = new VerityTreeBuilder(null)) {
+            ByteBuffer expected = builder.generateVerityTree(dataSource, null);
+            assertEquals(expected, builder.generateVerityTree(dataSource, leafHashes));
+        }
+    }
+
     /** Straightforward single-threaded implementation of the verity tree root hash. */
     private static byte[] referenceRootHash(byte[] data, byte[] salt) throws Exception {
         MessageDigest md = MessageDigest.getInstance("SHA-256");

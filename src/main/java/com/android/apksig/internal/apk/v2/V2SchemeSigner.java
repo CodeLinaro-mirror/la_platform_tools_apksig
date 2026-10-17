@@ -157,9 +157,13 @@ public abstract class V2SchemeSigner {
                 throws IOException, InvalidKeyException, NoSuchAlgorithmException,
                 SignatureException {
         return generateApkSignatureSchemeV2Block(executor, beforeCentralDir, centralDir, eocd,
-                signerConfigs, v3SigningEnabled, null);
+                signerConfigs, v3SigningEnabled, null, null);
     }
 
+    /**
+     * @param verityLeafHashes if not {@code null}, receives the APK Signature Scheme v4 Merkle tree
+     *     leaves of {@code beforeCentralDir}. See {@link ApkSigningBlockUtils#newVerityLeafHashes}.
+     */
     public static ApkSigningBlockUtils.SigningSchemeBlockAndDigests
             generateApkSignatureSchemeV2Block(
                     RunnablesExecutor executor,
@@ -168,12 +172,14 @@ public abstract class V2SchemeSigner {
                     DataSource eocd,
                     List<SignerConfig> signerConfigs,
                     boolean v3SigningEnabled,
-                    List<byte[]> preservedV2SignerBlocks)
+                    List<byte[]> preservedV2SignerBlocks,
+                    byte[] verityLeafHashes)
                     throws IOException, InvalidKeyException, NoSuchAlgorithmException,
                             SignatureException {
         Pair<List<SignerConfig>, Map<ContentDigestAlgorithm, byte[]>> digestInfo =
                 ApkSigningBlockUtils.computeContentDigests(
-                        executor, beforeCentralDir, centralDir, eocd, signerConfigs);
+                        executor, beforeCentralDir, centralDir, eocd, signerConfigs,
+                        verityLeafHashes);
         return new ApkSigningBlockUtils.SigningSchemeBlockAndDigests(
                 generateApkSignatureSchemeV2Block(
                         digestInfo.getFirst(), digestInfo.getSecond(), v3SigningEnabled,

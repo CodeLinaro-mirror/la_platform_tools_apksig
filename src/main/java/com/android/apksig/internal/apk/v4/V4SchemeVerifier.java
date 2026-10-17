@@ -240,7 +240,7 @@ public abstract class V4SchemeVerifier {
             byte[] expectedTree) throws IOException, NoSuchAlgorithmException {
         ApkSigningBlockUtils.VerityTreeAndDigest actualContentDigestInfo =
                 ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(
-                        RunnablesExecutor.MULTI_THREADED, apkContent);
+                        RunnablesExecutor.MULTI_THREADED, apkContent, null);
 
         ContentDigestAlgorithm algorithm = actualContentDigestInfo.contentDigestAlgorithm;
         final byte[] actualDigest = actualContentDigestInfo.rootHash;
