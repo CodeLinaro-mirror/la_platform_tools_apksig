@@ -24,9 +24,6 @@ import static com.android.apksig.internal.util.Resources.ML_DSA_65_CONSCRYPT_SIG
 import static com.android.apksig.internal.util.Resources.ML_DSA_87_CONSCRYPT_SIGNER_RESOURCE_NAME;
 import static com.android.apksig.internal.util.Resources.SECOND_RSA_1024_SIGNER_RESOURCE_NAME;
 import static com.android.apksig.internal.util.Resources.SECOND_RSA_2048_SIGNER_RESOURCE_NAME;
-// BEGIN-AOSP
-import static com.android.apksig.internal.util.Resources.TEST_GCP_KEY_RING;
-// END-AOSP
 import static com.android.apksig.internal.util.Resources.THIRD_RSA_2048_SIGNER_RESOURCE_NAME;
 
 import static org.junit.Assert.assertEquals;
@@ -45,12 +42,6 @@ import com.android.apksig.internal.apk.v3.V3SchemeSigner;
 import com.android.apksig.internal.util.AndroidSdkVersion;
 import com.android.apksig.internal.util.ByteBufferUtils;
 import com.android.apksig.internal.util.Resources;
-// BEGIN-AOSP
-import com.android.apksig.kms.aws.AwsSignerConfigGenerator;
-import com.android.apksig.kms.aws.KeyAliasClient;
-import com.android.apksig.kms.gcp.GcpSignerConfigGenerator;
-import com.android.apksig.kms.gcp.KeyRingClient;
-// END-AOSP
 import com.android.apksig.util.DataSource;
 
 import org.junit.Before;
@@ -291,118 +282,6 @@ public class SigningCertificateLineageTest {
         SignerCapabilities newSignerCapabilities = lineage.getSignerCapabilities(newSigner);
         assertExpectedCapabilityValues(newSignerCapabilities, newSignerCapabilityValues);
     }
-
-    // BEGIN-AOSP
-    @Test
-    public void
-            testRotationWithExitingLineageAndNonDefaultCapabilitiesForNewSigner_previousSignerAws()
-                    throws Exception {
-        try (KeyAliasClient client = new KeyAliasClient()) {
-            client.listKeyAliases();
-        } catch (Exception e) {
-            assumeNoException("Test cannot run without access to test data in AWS", e);
-        }
-        SigningCertificateLineage lineage =
-                createLineageWithSignersFromResources(
-                        Resources.toLineageSignerConfig(
-                                getClass(), FIRST_RSA_2048_SIGNER_RESOURCE_NAME),
-                        AwsSignerConfigGenerator.getLineageSignerConfigFromResources(
-                                getClass(), SECOND_RSA_2048_SIGNER_RESOURCE_NAME));
-        SignerConfig oldSigner = mSigners.get(mSigners.size() - 1);
-        SignerConfig newSigner =
-                Resources.toLineageSignerConfig(getClass(), THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
-        List<Boolean> newSignerCapabilityValues = Arrays.asList(false, false, false, false, false);
-        lineage =
-                lineage.spawnDescendant(
-                        oldSigner, newSigner, buildSignerCapabilities(newSignerCapabilityValues));
-        SignerCapabilities newSignerCapabilities = lineage.getSignerCapabilities(newSigner);
-        assertExpectedCapabilityValues(newSignerCapabilities, newSignerCapabilityValues);
-    }
-    // END-AOSP
-
-    // BEGIN-AOSP
-    @Test
-    public void
-            testRotationWithExitingLineageAndNonDefaultCapabilitiesForNewSigner_originalSignerAws()
-                    throws Exception {
-        try (KeyAliasClient client = new KeyAliasClient()) {
-            client.listKeyAliases();
-        } catch (Exception e) {
-            assumeNoException("Test cannot run without access to test data in AWS", e);
-        }
-        SigningCertificateLineage lineage =
-                createLineageWithSignersFromResources(
-                        AwsSignerConfigGenerator.getLineageSignerConfigFromResources(
-                                getClass(), FIRST_RSA_2048_SIGNER_RESOURCE_NAME),
-                        Resources.toLineageSignerConfig(
-                                getClass(), SECOND_RSA_1024_SIGNER_RESOURCE_NAME));
-        SignerConfig oldSigner = mSigners.get(mSigners.size() - 1);
-        SignerConfig newSigner =
-                Resources.toLineageSignerConfig(getClass(), THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
-        List<Boolean> newSignerCapabilityValues = Arrays.asList(false, false, false, false, false);
-        lineage =
-                lineage.spawnDescendant(
-                        oldSigner, newSigner, buildSignerCapabilities(newSignerCapabilityValues));
-        SignerCapabilities newSignerCapabilities = lineage.getSignerCapabilities(newSigner);
-        assertExpectedCapabilityValues(newSignerCapabilities, newSignerCapabilityValues);
-    }
-    // END-AOSP
-
-    // BEGIN-AOSP
-    @Test
-    public void
-            testRotationWithExitingLineageAndNonDefaultCapabilitiesForNewSigner_previousSignerGcp()
-                    throws Exception {
-        try (KeyRingClient keyRingClient = new KeyRingClient(TEST_GCP_KEY_RING)) {
-            keyRingClient.getKeyRing();
-        } catch (Exception e) {
-            assumeNoException("Test cannot run without access to test data in GCP", e);
-        }
-        SigningCertificateLineage lineage =
-                createLineageWithSignersFromResources(
-                        Resources.toLineageSignerConfig(
-                                getClass(), FIRST_RSA_2048_SIGNER_RESOURCE_NAME),
-                        GcpSignerConfigGenerator.getLineageSignerConfigFromResources(
-                                getClass(), SECOND_RSA_2048_SIGNER_RESOURCE_NAME));
-        SignerConfig oldSigner = mSigners.get(mSigners.size() - 1);
-        SignerConfig newSigner =
-                Resources.toLineageSignerConfig(getClass(), THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
-        List<Boolean> newSignerCapabilityValues = Arrays.asList(false, false, false, false, false);
-        lineage =
-                lineage.spawnDescendant(
-                        oldSigner, newSigner, buildSignerCapabilities(newSignerCapabilityValues));
-        SignerCapabilities newSignerCapabilities = lineage.getSignerCapabilities(newSigner);
-        assertExpectedCapabilityValues(newSignerCapabilities, newSignerCapabilityValues);
-    }
-    // END-AOSP
-
-    // BEGIN-AOSP
-    @Test
-    public void
-            testRotationWithExitingLineageAndNonDefaultCapabilitiesForNewSigner_originalSignerGcp()
-                    throws Exception {
-        try (KeyRingClient keyRingClient = new KeyRingClient(TEST_GCP_KEY_RING)) {
-            keyRingClient.getKeyRing();
-        } catch (Exception e) {
-            assumeNoException("Test cannot run without access to test data in GCP", e);
-        }
-        SigningCertificateLineage lineage =
-                createLineageWithSignersFromResources(
-                        GcpSignerConfigGenerator.getLineageSignerConfigFromResources(
-                                getClass(), FIRST_RSA_2048_SIGNER_RESOURCE_NAME),
-                        Resources.toLineageSignerConfig(
-                                getClass(), SECOND_RSA_1024_SIGNER_RESOURCE_NAME));
-        SignerConfig oldSigner = mSigners.get(mSigners.size() - 1);
-        SignerConfig newSigner =
-                Resources.toLineageSignerConfig(getClass(), THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
-        List<Boolean> newSignerCapabilityValues = Arrays.asList(false, false, false, false, false);
-        lineage =
-                lineage.spawnDescendant(
-                        oldSigner, newSigner, buildSignerCapabilities(newSignerCapabilityValues));
-        SignerCapabilities newSignerCapabilities = lineage.getSignerCapabilities(newSigner);
-        assertExpectedCapabilityValues(newSignerCapabilities, newSignerCapabilityValues);
-    }
-    // END-AOSP
 
     @Test
     public void testRotationWithExitingLineageAndNonDefaultCapabilitiesForNewSigner()

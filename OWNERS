@@ -1,2 +1,8 @@
+# Bug component: 1127443
+
 cbrubaker@google.com
 mpgroover@google.com
+
+include platform/tools/base:/build-system/gradle-api/OWNERS
+
+mattgilbride@google.com
