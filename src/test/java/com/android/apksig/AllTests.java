@@ -23,6 +23,7 @@ import org.junit.runners.Suite;
 @Suite.SuiteClasses({
     ApkSignerTest.class,
     ApkVerifierTest.class,
+    HintsTest.class,
     SigningCertificateLineageTest.class,
     SourceStampVerifierTest.class,
     com.android.apksig.apk.AllTests.class,
