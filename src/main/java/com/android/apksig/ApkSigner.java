@@ -1014,7 +1014,13 @@ public class ApkSigner {
             } catch (ZipFormatException ex) {
                 throw new ApkFormatException("Bad " + pinListCdRecord);
             }
-            pinPatterns = Hints.parsePinPatterns(patternBlob);
+            try {
+                pinPatterns = Hints.parsePinPatterns(patternBlob);
+            } catch (IllegalArgumentException ex) {
+                throw new ApkFormatException(
+                        "Bad " + Hints.PIN_HINT_ASSET_ZIP_ENTRY_NAME + ": " + ex.getMessage(),
+                        ex);
+            }
         }
         return pinPatterns;
     }

@@ -103,6 +103,7 @@ import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.security.MessageDigest;
@@ -2041,6 +2042,40 @@ public class ApkSignerTest {
                 .setAlignmentPreserved(true));
         assertTrue("pinlist.meta file must be in the signed APK.",
             resourceZipFileContains("golden-pinsapp-signed.apk", "pinlist.meta"));
+    }
+
+    @Test
+    public void testSignApk_MalformedPinlist_throwsApkFormatException() throws Exception {
+        List<ApkSigner.SignerConfig> rsa2048SignerConfig =
+                Collections.singletonList(
+                        getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME));
+        byte[] apkBytes = Resources.toByteArray(getClass(), "pinsapp-unsigned.apk");
+        byte[] originalPinlist = "AndroidManifest.xml\n".getBytes(StandardCharsets.UTF_8);
+        byte[] malformedPinlist = "[unclosed          \n".getBytes(StandardCharsets.UTF_8);
+        int offset = -1;
+        for (int i = 0; i <= apkBytes.length - originalPinlist.length; i++) {
+            if (Arrays.equals(
+                    Arrays.copyOfRange(apkBytes, i, i + originalPinlist.length),
+                    originalPinlist)) {
+                offset = i;
+                break;
+            }
+        }
+        assertTrue(offset >= 0);
+        System.arraycopy(malformedPinlist, 0, apkBytes, offset, malformedPinlist.length);
+
+        ApkFormatException exception =
+                assertThrows(
+                        ApkFormatException.class,
+                        () ->
+                                sign(
+                                        DataSources.asDataSource(ByteBuffer.wrap(apkBytes)),
+                                        new ApkSigner.Builder(rsa2048SignerConfig)));
+        assertTrue(
+                exception
+                        .getMessage()
+                        .startsWith("Bad " + Hints.PIN_HINT_ASSET_ZIP_ENTRY_NAME + ": "));
+        assertTrue(exception.getMessage().contains("[unclosed"));
     }
 
     @Test
