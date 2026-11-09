@@ -93,6 +93,9 @@ import javax.security.auth.x500.X500Principal;
 public class ApkSigningBlockUtils {
 
     private static final long CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES = 1024 * 1024;
+    /** fs-verity (APK Signature Scheme v4) Merkle tree page size and SHA-256 digest size. */
+    private static final int VERITY_PAGE_SIZE_BYTES = 4096;
+    private static final int VERITY_PAGE_DIGEST_SIZE_BYTES = 32;
     public static final int ANDROID_COMMON_PAGE_ALIGNMENT_BYTES = 4096;
     private static final byte[] APK_SIGNING_BLOCK_MAGIC =
           new byte[] {
@@ -167,7 +170,8 @@ public class ApkSigningBlockUtils {
                             contentDigestAlgorithms,
                             beforeApkSigningBlock,
                             centralDir,
-                            new ByteBufferDataSource(modifiedEocd));
+                            new ByteBufferDataSource(modifiedEocd),
+                            null);
             // Special checks for the verity algorithm requirements.
             if (actualContentDigests.containsKey(VERITY_CHUNKED_SHA256)) {
                 if ((beforeApkSigningBlock.size() % ANDROID_COMMON_PAGE_ALIGNMENT_BYTES != 0)) {
@@ -281,12 +285,19 @@ public class ApkSigningBlockUtils {
         return ApkSigningBlockUtilsLite.toHex(value);
     }
 
+    /**
+     * @param verityLeafHashes if not {@code null}, receives the APK Signature Scheme v4 Merkle tree
+     *     leaves of {@code beforeCentralDir}, computed while it is read for the 1 MB chunk
+     *     digests. See {@link #newVerityLeafHashes(long)}.
+     */
     public static Map<ContentDigestAlgorithm, byte[]> computeContentDigests(
             RunnablesExecutor executor,
             Set<ContentDigestAlgorithm> digestAlgorithms,
             DataSource beforeCentralDir,
             DataSource centralDir,
-            DataSource eocd) throws IOException, NoSuchAlgorithmException, DigestException {
+            DataSource eocd,
+            byte[] verityLeafHashes)
+            throws IOException, NoSuchAlgorithmException, DigestException {
         Map<ContentDigestAlgorithm, byte[]> contentDigests = new HashMap<>();
         Set<ContentDigestAlgorithm> oneMbChunkBasedAlgorithm = new HashSet<>();
         for (ContentDigestAlgorithm digestAlgorithm : digestAlgorithms) {
@@ -299,10 +310,11 @@ public class ApkSigningBlockUtils {
                 executor,
                 oneMbChunkBasedAlgorithm,
                 new DataSource[] { beforeCentralDir, centralDir, eocd },
-                contentDigests);
+                contentDigests,
+                verityLeafHashes);
 
         if (digestAlgorithms.contains(VERITY_CHUNKED_SHA256)) {
-            computeApkVerityDigest(beforeCentralDir, centralDir, eocd, contentDigests);
+            computeApkVerityDigest(executor, beforeCentralDir, centralDir, eocd, contentDigests);
         }
         return contentDigests;
     }
@@ -414,8 +426,13 @@ public class ApkSigningBlockUtils {
             RunnablesExecutor executor,
             Set<ContentDigestAlgorithm> digestAlgorithms,
             DataSource[] contents,
-            Map<ContentDigestAlgorithm, byte[]> outputContentDigests)
+            Map<ContentDigestAlgorithm, byte[]> outputContentDigests,
+            byte[] verityLeafHashes)
             throws NoSuchAlgorithmException, DigestException {
+        if (verityLeafHashes != null
+                && verityLeafHashes.length != getVerityLeafHashesSize(contents[0].size())) {
+            throw new IllegalArgumentException("Unexpected verityLeafHashes size");
+        }
         long chunkCountLong = 0;
         for (DataSource input : contents) {
             chunkCountLong +=
@@ -432,7 +449,8 @@ public class ApkSigningBlockUtils {
         }
 
         ChunkSupplier chunkSupplier = new ChunkSupplier(contents);
-        executor.execute(() -> new ChunkDigester(chunkSupplier, chunkDigestsList));
+        executor.execute(
+                () -> new ChunkDigester(chunkSupplier, chunkDigestsList, verityLeafHashes));
 
         // Compute and write out final digest for each algorithm.
         for (ChunkDigests chunkDigests : chunkDigestsList) {
@@ -476,17 +494,24 @@ public class ApkSigningBlockUtils {
         private final List<ChunkDigests> chunkDigests;
         private final List<MessageDigest> messageDigests;
         private final DataSink mdSink;
+        private final byte[] verityLeafHashes;
+        private final MessageDigest verityMd;
 
-        private ChunkDigester(ChunkSupplier dataSupplier, List<ChunkDigests> chunkDigests) {
+        private ChunkDigester(
+                ChunkSupplier dataSupplier,
+                List<ChunkDigests> chunkDigests,
+                byte[] verityLeafHashes) {
             this.dataSupplier = dataSupplier;
             this.chunkDigests = chunkDigests;
+            this.verityLeafHashes = verityLeafHashes;
             messageDigests = new ArrayList<>(chunkDigests.size());
-            for (ChunkDigests chunkDigest : chunkDigests) {
-                try {
+            try {
+                for (ChunkDigests chunkDigest : chunkDigests) {
                     messageDigests.add(chunkDigest.createMessageDigest());
-                } catch (NoSuchAlgorithmException ex) {
-                    throw new RuntimeException(ex);
                 }
+                verityMd = verityLeafHashes != null ? MessageDigest.getInstance("SHA-256") : null;
+            } catch (NoSuchAlgorithmException ex) {
+                throw new RuntimeException(ex);
             }
             mdSink = DataSinks.asDataSink(messageDigests.toArray(new MessageDigest[0]));
         }
@@ -510,6 +535,9 @@ public class ApkSigningBlockUtils {
                     mdSink.consume(chunkContentPrefix, 0, chunkContentPrefix.length);
 
                     // Then update with the chunk data.
+                    if (verityLeafHashes != null) {
+                        computeVerityLeaves(chunk);
+                    }
                     mdSink.consume(chunk.data);
 
                     // Now finalize chunk for all algorithms.
@@ -528,6 +556,26 @@ public class ApkSigningBlockUtils {
                 }
             } catch (IOException | DigestException e) {
                 throw new RuntimeException(e);
+            }
+        }
+
+        /**
+         * Outputs the SHA-256 digests of the full 4 KB pages of {@code chunk} into {@link
+         * #verityLeafHashes}. Chunks past the end of {@link #verityLeafHashes} (e.g. Central
+         * Directory chunks) are skipped.
+         */
+        private void computeVerityLeaves(ChunkSupplier.Chunk chunk) throws DigestException {
+            ByteBuffer page = chunk.data.duplicate();
+            int end = page.limit();
+            long leafOffset = chunk.chunkIndex * CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES
+                    / VERITY_PAGE_SIZE_BYTES * VERITY_PAGE_DIGEST_SIZE_BYTES;
+            for (int pageEnd = page.position() + VERITY_PAGE_SIZE_BYTES;
+                    pageEnd <= end && leafOffset < verityLeafHashes.length;
+                    pageEnd += VERITY_PAGE_SIZE_BYTES) {
+                page.limit(pageEnd);
+                verityMd.update(page);
+                verityMd.digest(verityLeafHashes, (int) leafOffset, VERITY_PAGE_DIGEST_SIZE_BYTES);
+                leafOffset += VERITY_PAGE_DIGEST_SIZE_BYTES;
             }
         }
     }
@@ -592,15 +640,15 @@ public class ApkSigningBlockUtils {
                     CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES);
 
             final int size = (int)remainingSize;
-            final ByteBuffer buffer = ByteBuffer.allocate(size);
+            // getByteBuffer() avoids copying the data when the DataSource is backed by a
+            // ByteBuffer (e.g. a memory-mapped file).
+            final ByteBuffer buffer;
             try {
-                dataSources[dataSourceIndex].copyTo(
-                        dataSourceChunkOffset * CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES, size,
-                        buffer);
+                buffer = dataSources[dataSourceIndex].getByteBuffer(
+                        dataSourceChunkOffset * CONTENT_DIGESTED_CHUNK_MAX_SIZE_BYTES, size);
             } catch (IOException e) {
                 throw new IllegalStateException("Failed to read chunk", e);
             }
-            buffer.rewind();
 
             return new Chunk(index, buffer, size);
         }
@@ -619,13 +667,14 @@ public class ApkSigningBlockUtils {
     }
 
     @SuppressWarnings("ByteBufferBackingArray")
-    private static void computeApkVerityDigest(DataSource beforeCentralDir, DataSource centralDir,
-            DataSource eocd, Map<ContentDigestAlgorithm, byte[]> outputContentDigests)
+    private static void computeApkVerityDigest(RunnablesExecutor executor,
+            DataSource beforeCentralDir, DataSource centralDir, DataSource eocd,
+            Map<ContentDigestAlgorithm, byte[]> outputContentDigests)
             throws IOException, NoSuchAlgorithmException {
         ByteBuffer encoded = createVerityDigestBuffer(true);
         // Use 0s as salt for now.  This also needs to be consistent in the fsverify header for
         // kernel to use.
-        try (VerityTreeBuilder builder = new VerityTreeBuilder(new byte[8])) {
+        try (VerityTreeBuilder builder = new VerityTreeBuilder(new byte[8], executor)) {
             byte[] rootHash = builder.generateVerityTreeRootHash(beforeCentralDir, centralDir,
                     eocd);
             encoded.put(rootHash);
@@ -662,18 +711,36 @@ public class ApkSigningBlockUtils {
         }
     }
 
+    /**
+     * @param precomputedLeafHashes leaves of the tree for a prefix of {@code dataSource}, as output
+     *     by {@link #computeContentDigests(RunnablesExecutor, DataSource, DataSource, DataSource,
+     *     List, byte[])}, or {@code null}
+     */
     @SuppressWarnings("ByteBufferBackingArray")
-    public static VerityTreeAndDigest computeChunkVerityTreeAndDigest(DataSource dataSource)
+    public static VerityTreeAndDigest computeChunkVerityTreeAndDigest(
+            RunnablesExecutor executor, DataSource dataSource, byte[] precomputedLeafHashes)
             throws IOException, NoSuchAlgorithmException {
         ByteBuffer encoded = createVerityDigestBuffer(false);
         // Use 0s as salt for now.  This also needs to be consistent in the fsverify header for
         // kernel to use.
-        try (VerityTreeBuilder builder = new VerityTreeBuilder(null)) {
-            ByteBuffer tree = builder.generateVerityTree(dataSource);
+        try (VerityTreeBuilder builder = new VerityTreeBuilder(null, executor)) {
+            ByteBuffer tree = builder.generateVerityTree(dataSource, precomputedLeafHashes);
             byte[] rootHash = builder.getRootHashFromTree(tree);
             encoded.put(rootHash);
             return new VerityTreeAndDigest(VERITY_CHUNKED_SHA256, encoded.array(), tree.array());
         }
+    }
+
+    /**
+     * Returns a buffer for the APK Signature Scheme v4 Merkle tree leaves of the first {@code
+     * dataSize} bytes of an APK: the SHA-256 digests of its full 4 KB pages.
+     */
+    public static byte[] newVerityLeafHashes(long dataSize) {
+        return new byte[getVerityLeafHashesSize(dataSize)];
+    }
+
+    private static int getVerityLeafHashesSize(long dataSize) {
+        return Math.toIntExact(dataSize / VERITY_PAGE_SIZE_BYTES * VERITY_PAGE_DIGEST_SIZE_BYTES);
     }
 
     private static long getChunkCount(long inputSize, long chunkSize) {
@@ -1049,6 +1116,8 @@ public class ApkSigningBlockUtils {
      *
      * @param signerConfigs signer configurations, one for each signer At least one signer config
      *        must be provided.
+     * @param verityLeafHashes if not {@code null}, receives the APK Signature Scheme v4 Merkle tree
+     *        leaves of {@code beforeCentralDir}. See {@link #newVerityLeafHashes(long)}.
      *
      * @throws IOException if an I/O error occurs
      * @throws NoSuchAlgorithmException if a required cryptographic algorithm implementation is
@@ -1062,7 +1131,8 @@ public class ApkSigningBlockUtils {
                     DataSource beforeCentralDir,
                     DataSource centralDir,
                     DataSource eocd,
-                    List<SignerConfig> signerConfigs)
+                    List<SignerConfig> signerConfigs,
+                    byte[] verityLeafHashes)
                             throws IOException, NoSuchAlgorithmException, SignatureException {
         if (signerConfigs.isEmpty()) {
             throw new IllegalArgumentException(
@@ -1086,7 +1156,8 @@ public class ApkSigningBlockUtils {
                             contentDigestAlgorithms,
                             beforeCentralDir,
                             centralDir,
-                            eocd);
+                            eocd,
+                            verityLeafHashes);
         } catch (IOException e) {
             throw new IOException("Failed to read APK being signed", e);
         } catch (DigestException e) {

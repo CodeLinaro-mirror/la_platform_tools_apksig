@@ -34,6 +34,7 @@ import com.android.apksig.internal.apk.v3.V3SchemeSigner;
 import com.android.apksig.internal.apk.v3.V3SchemeVerifier;
 import com.android.apksig.internal.util.Pair;
 import com.android.apksig.util.DataSource;
+import com.android.apksig.util.RunnablesExecutor;
 import com.android.apksig.zip.ZipFormatException;
 
 import java.io.File;
@@ -114,11 +115,16 @@ public abstract class V4SchemeSigner {
     /**
      * Compute hash tree and generate v4 signature for a given APK. Write the serialized data to
      * output file.
+     *
+     * @param precomputedLeafHashes leaves of the hash tree for a prefix of {@code apkContent}, or
+     *     {@code null}. See {@link ApkSigningBlockUtils#computeChunkVerityTreeAndDigest}.
      */
     public static void generateV4Signature(
-        DataSource apkContent, SignerConfig signerConfig, File outputFile)
+        RunnablesExecutor executor, DataSource apkContent, SignerConfig signerConfig,
+        File outputFile, byte[] precomputedLeafHashes)
         throws IOException, InvalidKeyException, NoSuchAlgorithmException {
-      Pair<V4Signature, byte[]> pair = generateV4Signature(apkContent, signerConfig);
+      Pair<V4Signature, byte[]> pair =
+          generateV4Signature(executor, apkContent, signerConfig, precomputedLeafHashes);
       try (final OutputStream output = new FileOutputStream(outputFile)) {
         pair.getFirst().writeTo(output);
         V4Signature.writeBytes(output, pair.getSecond());
@@ -128,10 +134,17 @@ public abstract class V4SchemeSigner {
       }
     }
 
-    /** Generate v4 signature and hash tree for a given APK. */
+    /**
+     * Generate v4 signature and hash tree for a given APK.
+     *
+     * @param precomputedLeafHashes leaves of the hash tree for a prefix of {@code apkContent}, or
+     *     {@code null}. See {@link ApkSigningBlockUtils#computeChunkVerityTreeAndDigest}.
+     */
     public static Pair<V4Signature, byte[]> generateV4Signature(
+            RunnablesExecutor executor,
             DataSource apkContent,
-            SignerConfig signerConfig)
+            SignerConfig signerConfig,
+            byte[] precomputedLeafHashes)
             throws IOException, InvalidKeyException, NoSuchAlgorithmException {
         // Salt has to stay empty for fs-verity compatibility.
         final byte[] salt = null;
@@ -146,7 +159,8 @@ public abstract class V4SchemeSigner {
 
         // Obtaining the merkle tree and the root hash in verity format.
         ApkSigningBlockUtils.VerityTreeAndDigest verityContentDigestInfo =
-                ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(apkContent);
+                ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(
+                        executor, apkContent, precomputedLeafHashes);
 
         final ContentDigestAlgorithm verityContentDigestAlgorithm =
                 verityContentDigestInfo.contentDigestAlgorithm;

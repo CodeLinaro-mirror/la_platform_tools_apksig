@@ -87,6 +87,7 @@ import com.android.apksig.kms.gcp.KeyRingClient;
 // END-AOSP
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.DataSources;
+import com.android.apksig.util.RunnablesExecutor;
 import com.android.apksig.zip.ZipFormatException;
 
 import org.bouncycastle.jce.provider.BouncyCastleProvider;
@@ -97,6 +98,7 @@ import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -108,6 +110,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.PrivateKey;
 import java.security.Provider;
 import java.security.Security;
 import java.security.Signature;
@@ -3688,6 +3691,56 @@ public class ApkSignerTest {
         assertVerificationWarning(result, null);
         assertTrue(result.isVerifiedUsingV3Scheme());
         assertFalse(result.isVerifiedUsingV31Scheme());
+    }
+
+    @Test
+    public void testV4_precomputedLeafHashesOnlyUsedForSignedApk() throws Exception {
+        // With v4 signing enabled, DefaultApkSignerEngine computes the v4 Merkle tree leaves along
+        // with the v2 digests. The v4 tree must match the one computed from scratch, both for the
+        // APK the engine signed and for an APK with a different v2 signature.
+        PrivateKey privateKey = Resources.toPrivateKey(
+                ApkSignerTest.class, FIRST_RSA_2048_SIGNER_RESOURCE_NAME + ".pk8");
+        List<X509Certificate> certs = Resources.toCertificateChain(
+                ApkSignerTest.class, FIRST_RSA_2048_SIGNER_RESOURCE_NAME + ".x509.pem");
+        DefaultApkSignerEngine engine =
+                new DefaultApkSignerEngine.Builder(
+                                Collections.singletonList(
+                                        new DefaultApkSignerEngine.SignerConfig.Builder(
+                                                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                                                        new KeyConfig.Jca(privateKey),
+                                                        certs)
+                                                .build()),
+                                AndroidSdkVersion.N)
+                        .setV1SigningEnabled(false)
+                        .setV3SigningEnabled(false)
+                        .setV4SigningEnabled(true)
+                        .build();
+        File signedApk = mTemporaryFolder.newFile();
+        new ApkSigner.Builder(engine)
+                .setInputApk(DataSources.asDataSource(
+                        ByteBuffer.wrap(Resources.toByteArray(getClass(), "original.apk"))))
+                .setOutputApk(signedApk)
+                .build()
+                .sign();
+        File otherApk = sign("golden-aligned-in.apk",
+                new ApkSigner.Builder(Collections.singletonList(
+                                getDefaultSignerConfigFromResources(
+                                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME)))
+                        .setV1SigningEnabled(false)
+                        .setV3SigningEnabled(false)
+                        .setV4SigningEnabled(false));
+
+        for (File apk : new File[] {signedApk, otherApk}) {
+            try (RandomAccessFile apkFile = new RandomAccessFile(apk, "r")) {
+                DataSource apkContent = DataSources.asDataSource(apkFile);
+                byte[] tree = engine.produceV4Signature(apkContent, new ByteArrayOutputStream());
+                assertArrayEquals(
+                        ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(
+                                        RunnablesExecutor.SINGLE_THREADED, apkContent, null)
+                                .tree,
+                        tree);
+            }
+        }
     }
 
     @Test
