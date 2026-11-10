@@ -22,6 +22,9 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import java.security.Provider;
+import java.security.Security;
+import java.security.Signature;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -34,6 +37,41 @@ import java.util.Set;
  * verification.
  */
 public class ApkSigTestUtils {
+    /**
+     * Installs Conscrypt's {@code OpenSSLProvider} at position 1 so its {@code KeyFactory.ML-DSA}
+     * (which supports Conscrypt 32-byte seed PKCS#8 ML-DSA private keys) precedes the built-in JDK
+     * {@code SUN} provider. Returns the installed {@link Provider}, or {@code null} if already
+     * installed or unavailable.
+     */
+    public static Provider installMlDsaProviderIfNeeded() {
+        try {
+            Provider conscryptProvider = new org.conscrypt.OpenSSLProvider();
+            if (Security.insertProviderAt(conscryptProvider, 1) != -1) {
+                return conscryptProvider;
+            }
+        } catch (Throwable ignored) {
+            // Host JDK 25+ provides ML-DSA verification natively when Conscrypt JNI is not loaded.
+        }
+        return null;
+    }
+
+    /**
+     * Returns {@code true} if {@code ML-DSA-65} {@link Signature} and {@code KeyFactory} support
+     * for the test Conscrypt seed {@code .pk8} private key are available in the JVM.
+     */
+    public static boolean isMlDsaSupported() {
+        try {
+            Signature.getInstance("ML-DSA-65");
+            com.android.apksig.internal.util.Resources.toPrivateKey(
+                    ApkSigTestUtils.class,
+                    com.android.apksig.internal.util.Resources
+                                    .ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME
+                            + ".pk8");
+            return true;
+        } catch (Throwable e) {
+            return false;
+        }
+    }
     /**
      * Asserts the provided verification {@code result} contains the expected {@code signers} for
      * each scheme that was used to verify the APK's signature.

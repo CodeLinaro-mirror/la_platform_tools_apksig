@@ -188,4 +188,5 @@ java_test_host {
         "libprotobuf-java-util-full",
         "slf4j-api",
     ],
+    jni_libs: ["libconscrypt_openjdk_jni"],
 }

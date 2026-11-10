@@ -19,9 +19,11 @@ package com.android.apksig.internal.apk.v4;
 import static com.android.apksig.internal.apk.ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V2;
 import static com.android.apksig.internal.apk.ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V3;
 import static com.android.apksig.internal.apk.ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V31;
+import static com.android.apksig.internal.apk.ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V32;
 import static com.android.apksig.internal.apk.ApkSigningBlockUtils.encodeCertificates;
 import static com.android.apksig.internal.apk.v2.V2SchemeConstants.APK_SIGNATURE_SCHEME_V2_BLOCK_ID;
 import static com.android.apksig.internal.apk.v3.V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID;
+import static com.android.apksig.internal.apk.v3.V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID;
 import static com.android.apksig.internal.apk.v3.V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID;
 
 import com.android.apksig.apk.ApkUtils;
@@ -47,12 +49,15 @@ import java.security.NoSuchAlgorithmException;
 import java.security.PublicKey;
 import java.security.SignatureException;
 import java.security.cert.CertificateEncodingException;
+import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 
 /**
@@ -376,6 +381,139 @@ public abstract class V4SchemeSigner {
         return pickBestDigest(contentDigests);
     }
 
+    /**
+     * Per-signer preferred V4 digests extracted from an APK's V3.2 hybrid signing block.
+     *
+     * <p>The classical and PQC signers in a V3.2 block may use different content digest algorithms
+     * (e.g., {@code CHUNKED_SHA256} for RSA-2048 vs {@code CHUNKED_SHA512} for ML-DSA). Their
+     * digests are never merged; each V4 record carries its own signer's preferred digest.
+     */
+    public static final class HybridDigests {
+        public final X509Certificate classicalCert;
+        public final byte[] classicalDigest;
+        public final X509Certificate pqcCert;
+        public final byte[] pqcDigest;
+
+        public HybridDigests(
+                X509Certificate classicalCert,
+                byte[] classicalDigest,
+                X509Certificate pqcCert,
+                byte[] pqcDigest) {
+            this.classicalCert = Objects.requireNonNull(classicalCert, "classicalCert");
+            this.classicalDigest = Objects.requireNonNull(classicalDigest, "classicalDigest");
+            this.pqcCert = Objects.requireNonNull(pqcCert, "pqcCert");
+            this.pqcDigest = Objects.requireNonNull(pqcDigest, "pqcDigest");
+        }
+
+        /**
+         * Returns the preferred V4 digest for {@code cert}, matching by encoded DER bytes.
+         */
+        public byte[] getDigestForCertificate(X509Certificate cert)
+                throws CertificateEncodingException {
+            byte[] encoded = cert.getEncoded();
+            if (Arrays.equals(encoded, classicalCert.getEncoded())) {
+                return classicalDigest;
+            }
+            if (Arrays.equals(encoded, pqcCert.getEncoded())) {
+                return pqcDigest;
+            }
+            return null;
+        }
+    }
+
+    /**
+     * Extracts the V3.2 hybrid signing block from {@code apk}, parses its two signers, and returns
+     * each signer's own preferred V4 digest ({@code CHUNKED_SHA512} &gt;
+     * {@code VERITY_CHUNKED_SHA256} &gt; {@code CHUNKED_SHA256}) without merging the two signers'
+     * digest lists.
+     *
+     * <p>Both an absent V3.2 block and a malformed V3.2 block throw {@link SignatureException}
+     * because this helper is only invoked when generating a {@code 0x70e1c89f} V4.2 extension
+     * entry, where either condition is a fatal signing precondition failure.
+     */
+    public static HybridDigests getV32SignerDigests(
+            DataSource apk, ApkUtils.ZipSections zipSections) throws SignatureException {
+        final Set<ContentDigestAlgorithm> contentDigestsToVerify = new HashSet<>(1);
+        final ApkSigningBlockUtils.Result result =
+                new ApkSigningBlockUtils.Result(VERSION_APK_SIGNATURE_SCHEME_V32);
+        try {
+            final SignatureInfo signatureInfo =
+                    ApkSigningBlockUtils.findSignature(
+                            apk, zipSections, APK_SIGNATURE_SCHEME_V32_BLOCK_ID, result);
+            final ByteBuffer apkSignatureSchemeV32Block = signatureInfo.signatureBlock;
+            V3SchemeVerifier.parseSigners(
+                    apkSignatureSchemeV32Block, contentDigestsToVerify, result);
+        } catch (Exception e) {
+            throw new SignatureException("Failed to extract and parse v3.2 block", e);
+        }
+
+        if (result.containsErrors()) {
+            throw new SignatureException("Failed to parse v3.2 block: " + result.getErrors());
+        }
+        if (result.signers.size() != 2) {
+            throw new SignatureException(
+                    "V3.2 block must have exactly two signers, found "
+                            + result.signers.size()
+                            + ", errors: "
+                            + result.getErrors());
+        }
+
+        ApkSigningBlockUtils.Result.SignerInfo classicalSigner = null;
+        ApkSigningBlockUtils.Result.SignerInfo pqcSigner = null;
+        for (ApkSigningBlockUtils.Result.SignerInfo signer : result.signers) {
+            if (signer.containsErrors()) {
+                throw new SignatureException("V3.2 signer parsing failed: " + signer.getErrors());
+            }
+            if (signer.certs.isEmpty()) {
+                throw new SignatureException("V3.2 signer has no certificates");
+            }
+            if (ApkSigningBlockUtils.isPqcSigner(signer.certs)) {
+                pqcSigner = signer;
+            } else {
+                classicalSigner = signer;
+            }
+        }
+        if (classicalSigner == null || pqcSigner == null) {
+            throw new SignatureException(
+                    "V3.2 block must contain one classical signer and one PQC signer");
+        }
+
+        byte[] classicalDigest = pickBestDigestForV4(classicalSigner.contentDigests);
+        byte[] pqcDigest = pickBestDigestForV4(pqcSigner.contentDigests);
+        return new HybridDigests(
+                classicalSigner.certs.get(0),
+                classicalDigest,
+                pqcSigner.certs.get(0),
+                pqcDigest);
+    }
+
+    static byte[] pickBestDigestForV4(
+            List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> contentDigests)
+            throws SignatureException {
+        if (contentDigests == null || contentDigests.isEmpty()) {
+            throw new SignatureException("Should have at least one digest");
+        }
+        Map<ContentDigestAlgorithm, byte[]> digestsByAlgorithm = new HashMap<>();
+        for (ApkSigningBlockUtils.Result.SignerInfo.ContentDigest contentDigest : contentDigests) {
+            SignatureAlgorithm signatureAlgorithm =
+                    SignatureAlgorithm.findById(contentDigest.getSignatureAlgorithmId());
+            if (signatureAlgorithm == null) {
+                continue;
+            }
+            ContentDigestAlgorithm contentDigestAlgorithm =
+                    signatureAlgorithm.getContentDigestAlgorithm();
+            if (!isSupported(contentDigestAlgorithm, true)) {
+                continue;
+            }
+            digestsByAlgorithm.put(contentDigestAlgorithm, contentDigest.getValue());
+        }
+        byte[] bestDigest = ApkSigningBlockUtils.pickBestDigestForV4(digestsByAlgorithm);
+        if (bestDigest == null) {
+            throw new SignatureException("Failed to find a supported digest in the source APK");
+        }
+        return bestDigest;
+    }
+
     private static byte[] getBestV2Digest(DataSource apk, ApkUtils.ZipSections zipSections)
             throws SignatureException {
         final Set<ContentDigestAlgorithm> contentDigestsToVerify = new HashSet<>(1);
@@ -413,44 +551,10 @@ public abstract class V4SchemeSigner {
         return pickBestDigest(contentDigests);
     }
 
-    private static byte[] pickBestDigest(List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> contentDigests) throws SignatureException {
-        if (contentDigests == null || contentDigests.isEmpty()) {
-            throw new SignatureException("Should have at least one digest");
-        }
-
-        int bestAlgorithmOrder = -1;
-        byte[] bestDigest = null;
-        for (ApkSigningBlockUtils.Result.SignerInfo.ContentDigest contentDigest : contentDigests) {
-            final SignatureAlgorithm signatureAlgorithm =
-                    SignatureAlgorithm.findById(contentDigest.getSignatureAlgorithmId());
-            final ContentDigestAlgorithm contentDigestAlgorithm =
-                    signatureAlgorithm.getContentDigestAlgorithm();
-            if (!isSupported(contentDigestAlgorithm, true)) {
-                continue;
-            }
-            final int algorithmOrder = digestAlgorithmSortingOrder(contentDigestAlgorithm);
-            if (bestAlgorithmOrder < algorithmOrder) {
-                bestAlgorithmOrder = algorithmOrder;
-                bestDigest = contentDigest.getValue();
-            }
-        }
-        if (bestDigest == null) {
-            throw new SignatureException("Failed to find a supported digest in the source APK");
-        }
-        return bestDigest;
-    }
-
-    public static int digestAlgorithmSortingOrder(ContentDigestAlgorithm contentDigestAlgorithm) {
-        switch (contentDigestAlgorithm) {
-            case CHUNKED_SHA256:
-                return 0;
-            case VERITY_CHUNKED_SHA256:
-                return 1;
-            case CHUNKED_SHA512:
-                return 2;
-            default:
-                return -1;
-        }
+    private static byte[] pickBestDigest(
+            List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> contentDigests)
+            throws SignatureException {
+        return pickBestDigestForV4(contentDigests);
     }
 
     private static boolean isSupported(final ContentDigestAlgorithm contentDigestAlgorithm,

@@ -26,21 +26,39 @@ import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.EXTENSION_TRA
 import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.MAX_EXTENSION_ENTRIES;
 import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.MAX_EXTENSION_ENTRY_SIZE;
 import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.MAX_EXTENSION_REGION_SIZE;
+import static com.android.apksig.internal.util.Resources.FIRST_RSA_2048_SIGNER_RESOURCE_NAME;
+import static com.android.apksig.internal.util.Resources.ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME;
+import static com.android.apksig.internal.util.Resources.SECOND_RSA_2048_SIGNER_RESOURCE_NAME;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.junit.Assume.assumeTrue;
 
+import com.android.apksig.ApkSigTestUtils;
+import com.android.apksig.ApkVerifier;
+import com.android.apksig.ApkVerifierTest;
+import com.android.apksig.apk.ApkUtils;
+import com.android.apksig.internal.apk.ApkSigningBlockUtils;
+import com.android.apksig.internal.apk.ContentDigestAlgorithm;
+import com.android.apksig.internal.apk.SignatureAlgorithm;
+import com.android.apksig.internal.apk.SignatureInfo;
+import com.android.apksig.internal.apk.v3.V3SchemeSigner;
+import com.android.apksig.internal.apk.v3.V3SchemeVerifier;
 import com.android.apksig.internal.apk.v4.V4ExtensionRegion.AbsentReason;
 import com.android.apksig.internal.apk.v4.V4ExtensionRegion.Entry;
 import com.android.apksig.internal.apk.v4.V4ExtensionRegion.EntryV1;
 import com.android.apksig.internal.apk.v4.V4ExtensionRegion.ParseResult;
 import com.android.apksig.internal.apk.v4.V4ExtensionRegion.UnsupportedEntry;
 import com.android.apksig.internal.util.Pair;
+import com.android.apksig.internal.util.Resources;
 import com.android.apksig.util.DataSink;
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.DataSources;
+import com.android.apksig.util.RunnablesExecutor;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -52,10 +70,18 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.security.PrivateKey;
+import java.security.Provider;
+import java.security.Security;
+import java.security.SignatureException;
+import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 
 @RunWith(JUnit4.class)
 public class V4ExtensionRegionTest {
@@ -1822,5 +1848,191 @@ public class V4ExtensionRegionTest {
             actualHex.append(String.format("%02x", b & 0xff));
         }
         assertEquals(expectedMinimalTreeElidedHex, actualHex.toString());
+    }
+
+    @Test
+    public void testGetV32SignerDigests_returnsPerSignerPreferredDigestsWithoutMerging()
+            throws Exception {
+        Provider conscryptProvider = ApkSigTestUtils.installMlDsaProviderIfNeeded();
+        try {
+            assumeTrue("ML-DSA not available", ApkSigTestUtils.isMlDsaSupported());
+            DataSource apk =
+                    Resources.toDataSource(
+                            ApkVerifierTest.class,
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+            ApkUtils.ZipSections zipSections = ApkUtils.findZipSections(apk);
+
+            V4SchemeSigner.HybridDigests hybridDigests =
+                    V4SchemeSigner.getV32SignerDigests(apk, zipSections);
+            assertNotNull(hybridDigests);
+
+            X509Certificate expectedClassicalCert =
+                    Resources.toCertificate(
+                            ApkVerifierTest.class, SECOND_RSA_2048_SIGNER_RESOURCE_NAME + ".x509.pem");
+            X509Certificate expectedPqcCert =
+                    Resources.toCertificate(
+                            ApkVerifierTest.class,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME + ".x509.pem");
+
+            assertArrayEquals(
+                    expectedClassicalCert.getEncoded(),
+                    hybridDigests.classicalCert.getEncoded());
+            assertArrayEquals(
+                    expectedPqcCert.getEncoded(),
+                    hybridDigests.pqcCert.getEncoded());
+
+            // The RSA-2048 signer uses CHUNKED_SHA256 (32 bytes), whereas the ML-DSA-65 signer
+            // uses CHUNKED_SHA512 (64 bytes). Ensure they are not merged.
+            assertEquals(32, hybridDigests.classicalDigest.length);
+            assertEquals(64, hybridDigests.pqcDigest.length);
+            assertFalse(Arrays.equals(hybridDigests.classicalDigest, hybridDigests.pqcDigest));
+
+            // Cross-check against the raw V3.2 signers in the APK signing block.
+            ApkSigningBlockUtils.Result v32Result =
+                    new ApkSigningBlockUtils.Result(
+                            ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V32);
+            SignatureInfo sigInfo =
+                    ApkSigningBlockUtils.findSignature(
+                            apk, zipSections, APK_SIGNATURE_SCHEME_V32_BLOCK_ID, v32Result);
+            V3SchemeVerifier.parseSigners(
+                    sigInfo.signatureBlock, new HashSet<ContentDigestAlgorithm>(), v32Result);
+            assertEquals(2, v32Result.signers.size());
+            for (ApkSigningBlockUtils.Result.SignerInfo signer : v32Result.signers) {
+                assertEquals(1, signer.contentDigests.size());
+                byte[] expectedDigest = signer.contentDigests.get(0).getValue();
+                if (ApkSigningBlockUtils.isPqcSigner(signer.certs)) {
+                    assertArrayEquals(expectedDigest, hybridDigests.pqcDigest);
+                    assertArrayEquals(
+                            expectedDigest,
+                            hybridDigests.getDigestForCertificate(expectedPqcCert));
+                } else {
+                    assertArrayEquals(expectedDigest, hybridDigests.classicalDigest);
+                    assertArrayEquals(
+                            expectedDigest,
+                            hybridDigests.getDigestForCertificate(expectedClassicalCert));
+                }
+            }
+
+            // Unrelated certificate returns null.
+            X509Certificate unrelatedCert =
+                    Resources.toCertificate(
+                            ApkVerifierTest.class, FIRST_RSA_2048_SIGNER_RESOURCE_NAME + ".x509.pem");
+            assertNull(hybridDigests.getDigestForCertificate(unrelatedCert));
+
+            // Negative case: APK with no V3.2 block fails with SignatureException.
+            DataSource v3OnlyApk =
+                    Resources.toDataSource(ApkVerifierTest.class, "v3-only-with-stamp.apk");
+            ApkUtils.ZipSections v3OnlySections = ApkUtils.findZipSections(v3OnlyApk);
+            try {
+                V4SchemeSigner.getV32SignerDigests(v3OnlyApk, v3OnlySections);
+                fail("Expected SignatureException when V3.2 block is absent");
+            } catch (SignatureException expected) {
+            }
+        } finally {
+            if (conscryptProvider != null) {
+                Security.removeProvider(conscryptProvider.getName());
+            }
+        }
+    }
+
+    @Test
+    public void testParseSigners_v31StandalonePqcRejectedWith31() throws Exception {
+        Provider conscryptProvider = ApkSigTestUtils.installMlDsaProviderIfNeeded();
+        try {
+            assumeTrue("ML-DSA not available", ApkSigTestUtils.isMlDsaSupported());
+            // A V3.1 block containing a standalone PQC signer (targeting SDK 37 <
+            // MIN_SDK_WITH_SINGLE_PQC_SUPPORT) parsed via V3SchemeVerifier.parseSigners() with
+            // VERSION_APK_SIGNATURE_SCHEME_V31 is rejected with Issue.V3_PQC_SIGNER_NOT_SUPPORTED
+            // ("3.1").
+            X509Certificate expectedPqcCert =
+                    Resources.toCertificate(
+                            ApkVerifierTest.class,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME + ".x509.pem");
+            PrivateKey mlDsaKey =
+                    Resources.toPrivateKey(
+                            ApkVerifierTest.class,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME + ".pk8");
+            ApkSigningBlockUtils.SignerConfig pqcV31Cfg = new ApkSigningBlockUtils.SignerConfig();
+            pqcV31Cfg.keyConfig = new com.android.apksig.KeyConfig.Jca(mlDsaKey);
+            pqcV31Cfg.certificates = Collections.singletonList(expectedPqcCert);
+            pqcV31Cfg.signatureAlgorithms =
+                    Collections.singletonList(SignatureAlgorithm.ML_DSA);
+            pqcV31Cfg.minSdkVersion =
+                    com.android.apksig.internal.apk.v3.V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT;
+            pqcV31Cfg.maxSdkVersion = Integer.MAX_VALUE;
+            DataSource dummySection = DataSources.asDataSource(ByteBuffer.allocate(64));
+            Pair<byte[], Integer> v31PqcBlock =
+                    new V3SchemeSigner.Builder(
+                                    dummySection,
+                                    dummySection,
+                                    dummySection,
+                                    Collections.singletonList(pqcV31Cfg))
+                            .setRunnablesExecutor(RunnablesExecutor.SINGLE_THREADED)
+                            .setBlockId(APK_SIGNATURE_SCHEME_V31_BLOCK_ID)
+                            .build()
+                            .generateApkSignatureSchemeV3BlockAndDigests()
+                            .signingSchemeBlock;
+            ApkSigningBlockUtils.Result v31PqcResult =
+                    new ApkSigningBlockUtils.Result(
+                            ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V31);
+            V3SchemeVerifier.parseSigners(
+                    ByteBuffer.wrap(v31PqcBlock.getFirst()).order(ByteOrder.LITTLE_ENDIAN),
+                    new HashSet<ContentDigestAlgorithm>(),
+                    v31PqcResult);
+            assertEquals(1, v31PqcResult.signers.size());
+            assertTrue(v31PqcResult.signers.get(0).containsErrors());
+            boolean foundPqcNotSupported = false;
+            for (ApkVerifier.IssueWithParams err : v31PqcResult.signers.get(0).getErrors()) {
+                if (err.getIssue() == ApkVerifier.Issue.V3_PQC_SIGNER_NOT_SUPPORTED) {
+                    assertEquals("3.1", err.getParams()[0]);
+                    foundPqcNotSupported = true;
+                }
+            }
+            assertTrue(
+                    "Expected V3_PQC_SIGNER_NOT_SUPPORTED on V3.1 standalone PQC signer",
+                    foundPqcNotSupported);
+        } finally {
+            if (conscryptProvider != null) {
+                Security.removeProvider(conscryptProvider.getName());
+            }
+        }
+    }
+
+    @Test
+    public void testPickBestDigestForV4_orderingAndUnknownAlgorithm() throws Exception {
+        byte[] sha256 = new byte[] {1, 2, 3};
+        byte[] verity256 = new byte[] {4, 5, 6};
+        byte[] sha512 = new byte[] {7, 8, 9, 10};
+
+        ApkSigningBlockUtils.Result.SignerInfo.ContentDigest dSha256 =
+                new ApkSigningBlockUtils.Result.SignerInfo.ContentDigest(
+                        SignatureAlgorithm.RSA_PKCS1_V1_5_WITH_SHA256.getId(), sha256);
+        ApkSigningBlockUtils.Result.SignerInfo.ContentDigest dVerity =
+                new ApkSigningBlockUtils.Result.SignerInfo.ContentDigest(
+                        SignatureAlgorithm.VERITY_RSA_PKCS1_V1_5_WITH_SHA256.getId(), verity256);
+        ApkSigningBlockUtils.Result.SignerInfo.ContentDigest dSha512 =
+                new ApkSigningBlockUtils.Result.SignerInfo.ContentDigest(
+                        SignatureAlgorithm.RSA_PKCS1_V1_5_WITH_SHA512.getId(), sha512);
+        ApkSigningBlockUtils.Result.SignerInfo.ContentDigest dUnknown =
+                new ApkSigningBlockUtils.Result.SignerInfo.ContentDigest(0x7fff, new byte[] {99});
+
+        // CHUNKED_SHA512 > VERITY_CHUNKED_SHA256 > CHUNKED_SHA256.
+        assertArrayEquals(
+                sha512,
+                V4SchemeSigner.pickBestDigestForV4(Arrays.asList(dSha256, dVerity, dSha512)));
+        // VERITY_CHUNKED_SHA256 > CHUNKED_SHA256.
+        assertArrayEquals(
+                verity256,
+                V4SchemeSigner.pickBestDigestForV4(Arrays.asList(dSha256, dVerity)));
+        // Unknown signature algorithm ID is ignored when a supported digest is present.
+        assertArrayEquals(
+                sha256,
+                V4SchemeSigner.pickBestDigestForV4(Arrays.asList(dUnknown, dSha256)));
+        // Only unknown digest algorithms fails with SignatureException.
+        try {
+            V4SchemeSigner.pickBestDigestForV4(Collections.singletonList(dUnknown));
+            fail("Expected SignatureException when no supported digest is present");
+        } catch (SignatureException expected) {
+        }
     }
 }
