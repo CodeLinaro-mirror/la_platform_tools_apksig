@@ -1404,4 +1404,423 @@ public class V4ExtensionRegionTest {
                     expected.getMessage().contains("signingInfos must not contain null"));
         }
     }
+
+    @Test
+    public void testPlaceholderDefaultSigner_sizeAndIncFsValidation() throws Exception {
+        V4Signature.SigningInfo placeholder = V4Signature.SigningInfo.placeholder();
+        assertEquals(
+                V4ExtensionRegion.PLACEHOLDER_SIGNATURE_ALGORITHM_ID,
+                placeholder.signatureAlgorithmId);
+        assertEquals(0, placeholder.apkDigest.length);
+        assertEquals(0, placeholder.certificate.length);
+        assertEquals(0, placeholder.additionalData.length);
+        assertEquals(0, placeholder.publicKey.length);
+        assertEquals(0, placeholder.signature.length);
+
+        byte[] placeholderBytes = placeholder.toByteArray();
+        assertEquals(24, placeholderBytes.length);
+        assertArrayEquals(new byte[24], placeholderBytes);
+        // Including the 4-byte length prefix of signing_infos, the placeholder is 28 bytes.
+        assertEquals(28, 4 + placeholderBytes.length);
+
+        V4Signature.HashingInfo hashingInfo =
+                new V4Signature.HashingInfo(
+                        V4Signature.HASHING_ALGORITHM_SHA256,
+                        V4Signature.LOG2_BLOCK_SIZE_4096_BYTES,
+                        new byte[0],
+                        new byte[32]);
+        V4Signature.SigningInfos signingInfos = new V4Signature.SigningInfos(placeholder);
+        V4Signature sig =
+                new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        hashingInfo.toByteArray(),
+                        signingInfos.toByteArray());
+
+        ByteArrayOutputStream headerOut = new ByteArrayOutputStream();
+        sig.writeTo(headerOut);
+        byte[] headerBytes = headerOut.toByteArray();
+        assertEquals(81, headerBytes.length);
+
+        // Golden byte-array check for the 81-byte header:
+        // version(4) + len(4) + hashingInfo(45) + len(4) + placeholder(24).
+        byte[] expectedHeader = new byte[81];
+        ByteBuffer expectedHeaderBuf =
+                ByteBuffer.wrap(expectedHeader).order(ByteOrder.LITTLE_ENDIAN);
+        expectedHeaderBuf.putInt(V4Signature.CURRENT_VERSION);
+        expectedHeaderBuf.putInt(45);
+        expectedHeaderBuf.putInt(V4Signature.HASHING_ALGORITHM_SHA256);
+        expectedHeaderBuf.put(V4Signature.LOG2_BLOCK_SIZE_4096_BYTES);
+        expectedHeaderBuf.putInt(0); // salt length
+        expectedHeaderBuf.putInt(32); // rawRootHash length
+        expectedHeaderBuf.position(expectedHeaderBuf.position() + 32);
+        expectedHeaderBuf.putInt(24); // signingInfos length
+        // Remaining 24 bytes are 0x00 (SigningInfo.placeholder()).
+        assertArrayEquals(expectedHeader, headerBytes);
+
+        validateIncFsV4Signature(headerBytes);
+
+        // Negative checks on validateIncFsV4Signature (each asserting its specific branch):
+        // 1. 129-byte additionalData rejected.
+        V4Signature.SigningInfo bigAddData =
+                new V4Signature.SigningInfo(
+                        new byte[0], new byte[0], new byte[129], new byte[0], 0, new byte[0]);
+        ByteArrayOutputStream bigAddOut = new ByteArrayOutputStream();
+        new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        hashingInfo.toByteArray(),
+                        new V4Signature.SigningInfos(bigAddData).toByteArray())
+                .writeTo(bigAddOut);
+        try {
+            validateIncFsV4Signature(bigAddOut.toByteArray());
+            fail("Expected IOException for 129-byte additionalData");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("additionalData has to be at most"));
+        }
+
+        // 2. 31-byte rawRootHash rejected.
+        V4Signature.HashingInfo badHashLen =
+                new V4Signature.HashingInfo(
+                        V4Signature.HASHING_ALGORITHM_SHA256,
+                        V4Signature.LOG2_BLOCK_SIZE_4096_BYTES,
+                        new byte[0],
+                        new byte[31]);
+        ByteArrayOutputStream badHashOut = new ByteArrayOutputStream();
+        new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        badHashLen.toByteArray(),
+                        signingInfos.toByteArray())
+                .writeTo(badHashOut);
+        try {
+            validateIncFsV4Signature(badHashOut.toByteArray());
+            fail("Expected IOException for 31-byte rawRootHash");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("rawRootHash has to be"));
+        }
+
+        // 3. Non-empty salt rejected.
+        V4Signature.HashingInfo nonEmptySalt =
+                new V4Signature.HashingInfo(
+                        V4Signature.HASHING_ALGORITHM_SHA256,
+                        V4Signature.LOG2_BLOCK_SIZE_4096_BYTES,
+                        new byte[] {1},
+                        new byte[32]);
+        ByteArrayOutputStream saltOut = new ByteArrayOutputStream();
+        new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        nonEmptySalt.toByteArray(),
+                        signingInfos.toByteArray())
+                .writeTo(saltOut);
+        try {
+            validateIncFsV4Signature(saltOut.toByteArray());
+            fail("Expected IOException for non-empty salt");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Unsupported salt"));
+        }
+
+        // 4. > 8096-byte header rejected.
+        try {
+            validateIncFsV4Signature(new byte[8097]);
+            fail("Expected IOException for > 8096-byte header");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Raw signature is too small or too large"));
+        }
+
+        // 5. 48-byte input (just below the 49-byte IncFS MinSignature = 4 + 17 + 28) rejected.
+        try {
+            validateIncFsV4Signature(new byte[48]);
+            fail("Expected IOException for < 49-byte header");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Raw signature is too small or too large"));
+        }
+
+        // 6. Invalid version in a >= 49-byte header rejected by V4Signature.readFrom.
+        byte[] badVersionBytes = Arrays.copyOf(headerBytes, headerBytes.length);
+        ByteBuffer.wrap(badVersionBytes).order(ByteOrder.LITTLE_ENDIAN).putInt(0, 3);
+        try {
+            validateIncFsV4Signature(badVersionBytes);
+            fail("Expected IOException for invalid signature version");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Invalid signature version"));
+        }
+
+        // 7. Empty hashing_info in a >= 49-byte buffer rejected.
+        ByteArrayOutputStream emptyHashingOut = new ByteArrayOutputStream();
+        new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        new byte[0],
+                        new V4Signature.SigningInfos(
+                                        new V4Signature.SigningInfo(
+                                                new byte[16],
+                                                new byte[16],
+                                                new byte[0],
+                                                new byte[0],
+                                                0,
+                                                new byte[0]))
+                                .toByteArray())
+                .writeTo(emptyHashingOut);
+        try {
+            validateIncFsV4Signature(emptyHashingOut.toByteArray());
+            fail("Expected IOException for empty hashing_info");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("hashing_info is empty"));
+        }
+
+        // 8. Empty signing_infos in a >= 49-byte buffer rejected.
+        ByteArrayOutputStream emptySigningOut = new ByteArrayOutputStream();
+        new V4Signature(V4Signature.CURRENT_VERSION, hashingInfo.toByteArray(), new byte[0])
+                .writeTo(emptySigningOut);
+        try {
+            validateIncFsV4Signature(emptySigningOut.toByteArray());
+            fail("Expected IOException for empty signing_infos");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("signing_infos is empty"));
+        }
+
+        // 9. Trailing byte after valid 81-byte header rejected.
+        byte[] trailingHeader = Arrays.copyOf(headerBytes, headerBytes.length + 1);
+        try {
+            validateIncFsV4Signature(trailingHeader);
+            fail("Expected IOException for trailing bytes in IncFS V4 signature header");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Trailing bytes"));
+        }
+
+        // 10. signing_infos > 7 KiB (V4Signature.MAX_SIGNING_INFOS_SIZE = 7168) within <= 8096-byte
+        // header rejected.
+        ByteArrayOutputStream over7KibSigningOut = new ByteArrayOutputStream();
+        new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        hashingInfo.toByteArray(),
+                        new byte[V4Signature.MAX_SIGNING_INFOS_SIZE + 1])
+                .writeTo(over7KibSigningOut);
+        try {
+            validateIncFsV4Signature(over7KibSigningOut.toByteArray());
+            fail("Expected IOException for signing_infos > 7 KiB");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("signing_infos exceeds 7 KiB"));
+        }
+    }
+
+    /**
+     * Port of {@code system/incremental_delivery/incfs/incfs.cpp} ({@code validateSignatureFormat})
+     * and {@code android.os.incremental.IncrementalStorage#validateV4Signature(byte[])}, plus
+     * additional test-only strictness checks (non-empty {@code hashing_info}/{@code signing_infos},
+     * the 7 KiB {@link V4Signature#MAX_SIGNING_INFOS_SIZE} cap, and no trailing bytes after the
+     * header).
+     */
+    private static void validateIncFsV4Signature(byte[] v4signatureBytes) throws IOException {
+        if (v4signatureBytes == null || v4signatureBytes.length == 0) {
+            return;
+        }
+        // From incfs.cpp: MinSignature = sizeof(uint32_t) + sizeof(IncFsHashingInfo) +
+        // sizeof(IncFsSigningInfo) = 4 + 17 + 28 = 49; kMaxSignatureSize = 8096.
+        int incfsMinSignatureSize = 4 + 17 + 28; // 49 bytes
+        int incfsMaxSignatureSize = 8096;
+        int incfsMaxHashSize = 32;
+        int incfsMaxAddDataSize = 128;
+        if (v4signatureBytes.length < incfsMinSignatureSize
+                || v4signatureBytes.length > incfsMaxSignatureSize) {
+            throw new IOException(
+                    "Raw signature is too small or too large: " + v4signatureBytes.length);
+        }
+
+        ByteArrayInputStream stream = new ByteArrayInputStream(v4signatureBytes);
+        V4Signature signature = V4Signature.readFrom(stream);
+        // Additional test-only strictness checks on header framing:
+        if (signature.hashingInfo == null || signature.hashingInfo.length == 0) {
+            throw new IOException("hashing_info is empty");
+        }
+        if (signature.signingInfos == null || signature.signingInfos.length == 0) {
+            throw new IOException("signing_infos is empty");
+        }
+        if (signature.signingInfos.length > V4Signature.MAX_SIGNING_INFOS_SIZE) {
+            throw new IOException(
+                    "signing_infos exceeds 7 KiB: " + signature.signingInfos.length);
+        }
+        if (stream.available() != 0) {
+            throw new IOException("Trailing bytes in IncFS V4 signature header");
+        }
+
+        V4Signature.HashingInfo hashingInfo =
+                V4Signature.HashingInfo.fromByteArray(signature.hashingInfo);
+        V4Signature.SigningInfos signingInfos =
+                V4Signature.SigningInfos.fromByteArray(signature.signingInfos);
+
+        if (hashingInfo.hashAlgorithm != V4Signature.HASHING_ALGORITHM_SHA256) {
+            throw new IOException("Unsupported hashAlgorithm: " + hashingInfo.hashAlgorithm);
+        }
+        if (hashingInfo.log2BlockSize != V4Signature.LOG2_BLOCK_SIZE_4096_BYTES) {
+            throw new IOException("Unsupported log2BlockSize: " + hashingInfo.log2BlockSize);
+        }
+        if (hashingInfo.salt != null && hashingInfo.salt.length > 0) {
+            throw new IOException("Unsupported salt: " + Arrays.toString(hashingInfo.salt));
+        }
+        if (hashingInfo.rawRootHash.length != incfsMaxHashSize) {
+            throw new IOException("rawRootHash has to be " + incfsMaxHashSize + " bytes");
+        }
+        if (signingInfos.signingInfo.additionalData.length > incfsMaxAddDataSize) {
+            throw new IOException(
+                    "additionalData has to be at most " + incfsMaxAddDataSize + " bytes");
+        }
+    }
+
+    @Test
+    public void testWriteTreeElided_matchesFullOutputWithZeroTree() throws Exception {
+        V4Signature sig = createLegacyV4Signature();
+        byte[] tree = new byte[4096];
+        Arrays.fill(tree, (byte) 0x5A);
+        EntryV1 entry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Arrays.asList(
+                                createSigningInfo(10, 0x0103), createSigningInfo(20, 0x0c01)));
+        byte[] extensionRegion = V4ExtensionRegion.serialize(Collections.singletonList(entry));
+
+        byte[] fullIdsig = buildIdsigBytes(sig, tree, extensionRegion);
+
+        ByteArrayOutputStream headerOut = new ByteArrayOutputStream();
+        sig.writeTo(headerOut);
+        int headerLen = headerOut.size();
+
+        // Replace sized_bytes(tree) in fullIdsig with uint32(0).
+        ByteArrayOutputStream expectedTreeElided = new ByteArrayOutputStream();
+        expectedTreeElided.write(fullIdsig, 0, headerLen);
+        V4Signature.writeIntLE(expectedTreeElided, 0);
+        expectedTreeElided.write(
+                fullIdsig,
+                headerLen + 4 + tree.length,
+                fullIdsig.length - (headerLen + 4 + tree.length));
+
+        ByteArrayOutputStream actualTreeElided = new ByteArrayOutputStream();
+        V4SchemeSigner.writeTreeElided(sig, extensionRegion, actualTreeElided);
+        assertArrayEquals(expectedTreeElided.toByteArray(), actualTreeElided.toByteArray());
+
+        // Verify the tree-elided bytes parse back cleanly with V4Signature and V4ExtensionRegion.
+        DataSource ds =
+                DataSources.asDataSource(ByteBuffer.wrap(actualTreeElided.toByteArray()));
+        Pair<V4Signature, Long> readPair = V4Signature.readFrom(ds);
+        assertEquals(headerLen + 4L, readPair.getSecond().longValue());
+        ParseResult parseResult = V4ExtensionRegion.parse(ds, readPair.getSecond());
+        assertTrue(parseResult.isPresent());
+        assertEquals(1, parseResult.entries.size());
+        assertTrue(parseResult.entries.get(0) instanceof EntryV1);
+        assertEquals(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, parseResult.entries.get(0).blockId);
+
+        // Null and empty extensionRegion both still emit header || uint32(0) (headerLen + 4 bytes)
+        // with no trailing extension bytes.
+        ByteArrayOutputStream expectedNoRegion = new ByteArrayOutputStream();
+        sig.writeTo(expectedNoRegion);
+        V4Signature.writeIntLE(expectedNoRegion, 0);
+        byte[] expectedNoRegionBytes = expectedNoRegion.toByteArray();
+        assertEquals(headerLen + 4, expectedNoRegionBytes.length);
+
+        for (byte[] emptyOrNullRegion : new byte[][] {null, new byte[0]}) {
+            ByteArrayOutputStream noRegionOut = new ByteArrayOutputStream();
+            V4SchemeSigner.writeTreeElided(sig, emptyOrNullRegion, noRegionOut);
+            byte[] noRegionBytes = noRegionOut.toByteArray();
+            assertEquals(headerLen + 4, noRegionBytes.length);
+            assertArrayEquals(expectedNoRegionBytes, noRegionBytes);
+
+            DataSource noRegionDs = DataSources.asDataSource(ByteBuffer.wrap(noRegionBytes));
+            Pair<V4Signature, Long> noRegionRead = V4Signature.readFrom(noRegionDs);
+            assertEquals(headerLen + 4L, noRegionRead.getSecond().longValue());
+            assertEquals(noRegionDs.size(), noRegionRead.getSecond().longValue());
+
+            ParseResult noRegionParse =
+                    V4ExtensionRegion.parse(noRegionDs, noRegionRead.getSecond());
+            assertTrue(noRegionParse.isAbsent());
+            assertFalse(noRegionParse.isMalformed());
+            assertEquals(AbsentReason.NO_TRAILER, noRegionParse.absentReason);
+        }
+
+        // Also verify tree-elided output with the 81-byte placeholder default signer header.
+        V4Signature.HashingInfo hashingInfo =
+                new V4Signature.HashingInfo(
+                        V4Signature.HASHING_ALGORITHM_SHA256,
+                        V4Signature.LOG2_BLOCK_SIZE_4096_BYTES,
+                        new byte[0],
+                        new byte[32]);
+        V4Signature placeholderSig =
+                new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        hashingInfo.toByteArray(),
+                        new V4Signature.SigningInfos(V4Signature.SigningInfo.placeholder())
+                                .toByteArray());
+        ByteArrayOutputStream placeholderTreeElided = new ByteArrayOutputStream();
+        V4SchemeSigner.writeTreeElided(placeholderSig, extensionRegion, placeholderTreeElided);
+        DataSource placeholderDs =
+                DataSources.asDataSource(ByteBuffer.wrap(placeholderTreeElided.toByteArray()));
+        Pair<V4Signature, Long> placeholderReadPair = V4Signature.readFrom(placeholderDs);
+        assertEquals(81L + 4L, placeholderReadPair.getSecond().longValue());
+        ParseResult placeholderParseResult =
+                V4ExtensionRegion.parse(placeholderDs, placeholderReadPair.getSecond());
+        assertTrue(placeholderParseResult.isPresent());
+        assertEquals(1, placeholderParseResult.entries.size());
+        assertTrue(placeholderParseResult.entries.get(0) instanceof EntryV1);
+
+        // Literal golden hex vector for a minimal tree-elided stream (81-byte placeholder header +
+        // 4-byte zero tree length + 64-byte 1-entry extension region = 149 bytes).
+        EntryV1 minimalEntry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Collections.singletonList(V4Signature.SigningInfo.placeholder()));
+        ByteArrayOutputStream minimalTreeElided = new ByteArrayOutputStream();
+        V4SchemeSigner.writeTreeElided(
+                placeholderSig,
+                V4ExtensionRegion.serialize(Collections.singletonList(minimalEntry)),
+                minimalTreeElided);
+        String expectedMinimalTreeElidedHex =
+                // 81-byte V4 header with placeholder default signer:
+                "02000000" // version = 2
+                        + "2d000000" // hashing_info size = 45
+                        + "01000000" // hashAlgorithm = SHA256 (1)
+                        + "0c" // log2BlockSize = 12 (4096)
+                        + "00000000" // salt size = 0
+                        + "20000000" // rawRootHash size = 32
+                        + "0000000000000000000000000000000000000000000000000000000000000000"
+                        + "18000000" // signing_infos size = 24
+                        + "000000000000000000000000000000000000000000000000" // placeholder
+                        // 4-byte elided verity_tree length = 0:
+                        + "00000000"
+                        // 64-byte V4.2 extension region (1 entry + 12-byte trailer):
+                        + "30000000" // entry #1 size = 48
+                        + "01000000" // entry_version = 1
+                        + "9fc8e170" // block_id = 0x70e1c89f (LE)
+                        + "25000000" // min_sdk_version = 37
+                        + "ffffff7f" // max_sdk_version = Integer.MAX_VALUE
+                        + "01000000" // signer_count = 1
+                        + "18000000" // SigningInfo #1 size = 24
+                        + "000000000000000000000000000000000000000000000000" // SigningInfo #1
+                        + "34000000" // trailer entries_size = 52 (uint32 LE)
+                        + "5634534947455854"; // trailer magic "V4SIGEXT"
+        StringBuilder actualHex = new StringBuilder();
+        for (byte b : minimalTreeElided.toByteArray()) {
+            actualHex.append(String.format("%02x", b & 0xff));
+        }
+        assertEquals(expectedMinimalTreeElidedHex, actualHex.toString());
+    }
 }

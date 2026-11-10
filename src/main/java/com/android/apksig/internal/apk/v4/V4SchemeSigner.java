@@ -135,6 +135,36 @@ public abstract class V4SchemeSigner {
     }
 
     /**
+     * Writes a tree-elided {@code .idsig} stream ({@code version || hashing_info || signing_infos
+     * || uint32(0) || extension_region}) to {@code out}.
+     *
+     * <p>This method always writes the 4-byte {@code verity_tree} length {@code uint32(0)}, even
+     * when {@code extensionRegion} is {@code null} or empty (in which case no extension region
+     * bytes are appended). This produces the tree-elided {@code .idsig} form defined by APK
+     * Signature Scheme v4.2, not the legacy header-only {@code .idsig} used by pre-V4.2 FSI
+     * deliveries; callers that need a legacy header-only file must use
+     * {@link V4Signature#writeTo(OutputStream)} instead.
+     *
+     * <p>Note that pre-V4.2 {@code apksig} releases treat {@code uint32(0)} as a 0-byte tree and
+     * fail tree verification ({@code V4_SIG_APK_TREE_DID_NOT_VERIFY}), whereas the Android
+     * platform reads only the legacy header and is unaffected.
+     *
+     * @param sig the V4 signature header to write
+     * @param extensionRegion optional serialized V4.2 extension region bytes, or {@code null} or
+     *     empty to omit the extension region
+     * @param out destination stream
+     * @throws IOException if an I/O error occurs while writing to {@code out}
+     */
+    public static void writeTreeElided(
+            V4Signature sig, byte[] extensionRegion, OutputStream out) throws IOException {
+        sig.writeTo(out);
+        V4Signature.writeIntLE(out, 0);
+        if (extensionRegion != null && extensionRegion.length > 0) {
+            out.write(extensionRegion);
+        }
+    }
+
+    /**
      * Generate v4 signature and hash tree for a given APK.
      *
      * @param precomputedLeafHashes leaves of the hash tree for a prefix of {@code apkContent}, or
