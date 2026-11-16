@@ -758,53 +758,56 @@ public class ApkSigningBlockUtils {
             throws InvalidKeyException, NoSuchAlgorithmException {
         byte[] encodedPublicKey = null;
         if ("X.509".equals(publicKey.getFormat())) {
-            encodedPublicKey = publicKey.getEncoded();
-            // if the key is an RSA key check for a negative modulus
-            String keyAlgorithm = publicKey.getAlgorithm();
-            if ("RSA".equals(keyAlgorithm) || OID_RSA_ENCRYPTION.equals(keyAlgorithm)) {
-                try {
-                    // Parse the encoded public key into the separate elements of the
-                    // SubjectPublicKeyInfo to obtain the SubjectPublicKey.
-                    ByteBuffer encodedPublicKeyBuffer = ByteBuffer.wrap(encodedPublicKey);
-                    SubjectPublicKeyInfo subjectPublicKeyInfo = Asn1BerParser.parse(
-                            encodedPublicKeyBuffer, SubjectPublicKeyInfo.class);
-                    // The SubjectPublicKey is encoded as a bit string within the
-                    // SubjectPublicKeyInfo. The first byte of the encoding is the number of padding
-                    // bits; store this and decode the rest of the bit string into the RSA modulus
-                    // and exponent.
-                    ByteBuffer subjectPublicKeyBuffer = subjectPublicKeyInfo.subjectPublicKey;
-                    byte padding = subjectPublicKeyBuffer.get();
-                    RSAPublicKey rsaPublicKey = Asn1BerParser.parse(subjectPublicKeyBuffer,
-                            RSAPublicKey.class);
-                    // if the modulus is negative then attempt to reencode it with a leading 0 sign
-                    // byte.
-                    if (rsaPublicKey.modulus.compareTo(BigInteger.ZERO) < 0) {
-                        // A negative modulus indicates the leading bit in the integer is 1. Per
-                        // ASN.1 encoding rules to encode a positive integer with the leading bit
-                        // set to 1 a byte containing all zeros should precede the integer encoding.
-                        byte[] encodedModulus = rsaPublicKey.modulus.toByteArray();
-                        byte[] reencodedModulus = new byte[encodedModulus.length + 1];
-                        reencodedModulus[0] = 0;
-                        System.arraycopy(encodedModulus, 0, reencodedModulus, 1,
-                                encodedModulus.length);
-                        rsaPublicKey.modulus = new BigInteger(reencodedModulus);
-                        // Once the modulus has been corrected reencode the RSAPublicKey, then
-                        // restore the padding value in the bit string and reencode the entire
-                        // SubjectPublicKeyInfo to be returned to the caller.
-                        byte[] reencodedRSAPublicKey = Asn1DerEncoder.encode(rsaPublicKey);
-                        byte[] reencodedSubjectPublicKey =
-                                new byte[reencodedRSAPublicKey.length + 1];
-                        reencodedSubjectPublicKey[0] = padding;
-                        System.arraycopy(reencodedRSAPublicKey, 0, reencodedSubjectPublicKey, 1,
-                                reencodedRSAPublicKey.length);
-                        subjectPublicKeyInfo.subjectPublicKey = ByteBuffer.wrap(
-                                reencodedSubjectPublicKey);
-                        encodedPublicKey = Asn1DerEncoder.encode(subjectPublicKeyInfo);
+            synchronized (publicKey) {
+                encodedPublicKey = publicKey.getEncoded();
+                // if the key is an RSA key check for a negative modulus
+                String keyAlgorithm = publicKey.getAlgorithm();
+                if ("RSA".equals(keyAlgorithm) || OID_RSA_ENCRYPTION.equals(keyAlgorithm)) {
+                    try {
+                        // Parse the encoded public key into the separate elements of the
+                        // SubjectPublicKeyInfo to obtain the SubjectPublicKey.
+                        ByteBuffer encodedPublicKeyBuffer = ByteBuffer.wrap(encodedPublicKey);
+                        SubjectPublicKeyInfo subjectPublicKeyInfo = Asn1BerParser.parse(
+                                encodedPublicKeyBuffer, SubjectPublicKeyInfo.class);
+                        // The SubjectPublicKey is encoded as a bit string within the
+                        // SubjectPublicKeyInfo. The first byte of the encoding is the number of
+                        // padding bits; store this and decode the rest of the bit string into the
+                        // RSA modulus and exponent.
+                        ByteBuffer subjectPublicKeyBuffer = subjectPublicKeyInfo.subjectPublicKey;
+                        byte padding = subjectPublicKeyBuffer.get();
+                        RSAPublicKey rsaPublicKey = Asn1BerParser.parse(subjectPublicKeyBuffer,
+                                RSAPublicKey.class);
+                        // if the modulus is negative then attempt to reencode it with a leading 0
+                        // sign byte.
+                        if (rsaPublicKey.modulus.compareTo(BigInteger.ZERO) < 0) {
+                            // A negative modulus indicates the leading bit in the integer is 1. Per
+                            // ASN.1 encoding rules to encode a positive integer with the leading
+                            // bit set to 1 a byte containing all zeros should precede the integer
+                            // encoding.
+                            byte[] encodedModulus = rsaPublicKey.modulus.toByteArray();
+                            byte[] reencodedModulus = new byte[encodedModulus.length + 1];
+                            reencodedModulus[0] = 0;
+                            System.arraycopy(encodedModulus, 0, reencodedModulus, 1,
+                                    encodedModulus.length);
+                            rsaPublicKey.modulus = new BigInteger(reencodedModulus);
+                            // Once the modulus has been corrected reencode the RSAPublicKey, then
+                            // restore the padding value in the bit string and reencode the entire
+                            // SubjectPublicKeyInfo to be returned to the caller.
+                            byte[] reencodedRSAPublicKey = Asn1DerEncoder.encode(rsaPublicKey);
+                            byte[] reencodedSubjectPublicKey =
+                                    new byte[reencodedRSAPublicKey.length + 1];
+                            reencodedSubjectPublicKey[0] = padding;
+                            System.arraycopy(reencodedRSAPublicKey, 0, reencodedSubjectPublicKey, 1,
+                                    reencodedRSAPublicKey.length);
+                            subjectPublicKeyInfo.subjectPublicKey = ByteBuffer.wrap(
+                                    reencodedSubjectPublicKey);
+                            encodedPublicKey = Asn1DerEncoder.encode(subjectPublicKeyInfo);
+                        }
+                    } catch (Asn1DecodingException | Asn1EncodingException e) {
+                        System.out.println("Caught a exception encoding the public key: " + e);
+                        e.printStackTrace();
+                        encodedPublicKey = null;
                     }
-                } catch (Asn1DecodingException | Asn1EncodingException e) {
-                    System.out.println("Caught a exception encoding the public key: " + e);
-                    e.printStackTrace();
-                    encodedPublicKey = null;
                 }
             }
         }
