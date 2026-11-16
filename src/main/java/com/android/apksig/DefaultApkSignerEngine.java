@@ -800,7 +800,6 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
      *     subset of entryNames
      */
     @Override
-    @SuppressWarnings("AndroidJdkLibsChecker")
     public Set<String> initWith(byte[] manifestBytes, Set<String> entryNames) {
         V1SchemeVerifier.Result result = new V1SchemeVerifier.Result();
         Pair<ManifestParser.Section, Map<String, ManifestParser.Section>> sections =
