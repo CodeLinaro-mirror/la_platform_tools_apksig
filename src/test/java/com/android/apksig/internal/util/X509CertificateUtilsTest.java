@@ -17,6 +17,7 @@
 package com.android.apksig.internal.util;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.fail;
 
 import org.junit.Test;
@@ -25,9 +26,11 @@ import org.junit.runners.JUnit4;
 
 import java.io.ByteArrayInputStream;
 import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -147,6 +150,37 @@ public class X509CertificateUtilsTest {
                         + "generateCertificates",
                 0, X509CertificateUtils.generateCertificates(
                         new ByteArrayInputStream(new byte[0])).size());
+    }
+
+    @Test
+    public void testGenerateCertificateWithMalformedPemFooterThrows() throws Exception {
+        String validPem =
+                new String(
+                        Resources.toByteArray(
+                                X509CertificateUtilsTest.class, RSA_2048_VALID_PEM_ENCODING),
+                        StandardCharsets.US_ASCII);
+        byte[] mismatchedFooter =
+                validPem.replace("-----END CERTIFICATE-----", "-----END PRIVATE KEY-----")
+                        .getBytes(StandardCharsets.US_ASCII);
+        byte[] truncatedFooter =
+                validPem.replace("-----END CERTIFICATE-----", "-----END CERT")
+                        .trim()
+                        .getBytes(StandardCharsets.US_ASCII);
+        byte[] missingFooter =
+                validPem.replace("-----END CERTIFICATE-----", "")
+                        .getBytes(StandardCharsets.US_ASCII);
+
+        for (byte[] malformedPem :
+                new byte[][] {mismatchedFooter, truncatedFooter, missingFooter}) {
+            assertThrows(
+                    CertificateException.class,
+                    () -> X509CertificateUtils.generateCertificate(malformedPem));
+            assertThrows(
+                    CertificateException.class,
+                    () ->
+                            X509CertificateUtils.generateCertificates(
+                                    new ByteArrayInputStream(malformedPem)));
+        }
     }
 
     private static Set<String> createSetOfValues(String... values) {
