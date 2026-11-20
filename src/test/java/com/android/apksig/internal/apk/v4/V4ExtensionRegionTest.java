@@ -1,0 +1,1407 @@
+/*
+ * Copyright (C) 2026 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package com.android.apksig.internal.apk.v4;
+
+import static com.android.apksig.internal.apk.v3.V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID;
+import static com.android.apksig.internal.apk.v3.V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.ENTRY_SELECTION_PREFIX_SIZE;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.ENTRY_V1_PREFIX_SIZE;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.ENTRY_VERSION_1;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.EXTENSION_REGION_MAGIC;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.EXTENSION_TRAILER_SIZE;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.MAX_EXTENSION_ENTRIES;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.MAX_EXTENSION_ENTRY_SIZE;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.MAX_EXTENSION_REGION_SIZE;
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
+
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion.AbsentReason;
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion.Entry;
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion.EntryV1;
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion.ParseResult;
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion.UnsupportedEntry;
+import com.android.apksig.internal.util.Pair;
+import com.android.apksig.util.DataSink;
+import com.android.apksig.util.DataSource;
+import com.android.apksig.util.DataSources;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.junit.runners.JUnit4;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+@RunWith(JUnit4.class)
+public class V4ExtensionRegionTest {
+
+    private static V4Signature.SigningInfo createSigningInfo(int seed, int algorithmId) {
+        byte[] digest = new byte[] {(byte) seed, (byte) (seed + 1), (byte) (seed + 2)};
+        byte[] cert = new byte[] {0x30, (byte) seed, 0x01, 0x02};
+        byte[] additionalData = new byte[0];
+        byte[] pubKey = new byte[] {0x04, (byte) seed, 0x05};
+        byte[] sig = new byte[] {0x06, (byte) seed, 0x07, 0x08};
+        return new V4Signature.SigningInfo(
+                digest, cert, additionalData, pubKey, algorithmId, sig);
+    }
+
+    private static V4Signature createLegacyV4Signature() {
+        V4Signature.HashingInfo hashingInfo =
+                new V4Signature.HashingInfo(
+                        V4Signature.HASHING_ALGORITHM_SHA256,
+                        V4Signature.LOG2_BLOCK_SIZE_4096_BYTES,
+                        new byte[0],
+                        new byte[32]);
+        V4Signature.SigningInfos signingInfos =
+                new V4Signature.SigningInfos(createSigningInfo(1, 0x0103));
+        return new V4Signature(
+                V4Signature.CURRENT_VERSION,
+                hashingInfo.toByteArray(),
+                signingInfos.toByteArray());
+    }
+
+    private static byte[] buildIdsigBytes(
+            V4Signature sig, byte[] tree, byte[] extensionRegionBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        sig.writeTo(out);
+        V4Signature.writeBytes(out, tree);
+        if (extensionRegionBytes != null) {
+            out.write(extensionRegionBytes);
+        }
+        return out.toByteArray();
+    }
+
+    private static byte[] buildRawEntryBytes(
+            int entryVersion, int blockId, int minSdkVersion, int maxSdkVersion, byte[] body) {
+        int bodyLen = body != null ? body.length : 0;
+        ByteBuffer buf =
+                ByteBuffer.allocate(ENTRY_SELECTION_PREFIX_SIZE + bodyLen)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(entryVersion);
+        buf.putInt(blockId);
+        buf.putInt(minSdkVersion);
+        buf.putInt(maxSdkVersion);
+        if (bodyLen > 0) {
+            buf.put(body);
+        }
+        return buf.array();
+    }
+
+    private static byte[] buildRawRegionBytes(List<byte[]> rawEntries) {
+        long entriesSize = 0;
+        for (byte[] entry : rawEntries) {
+            entriesSize += 4L + entry.length;
+        }
+        ByteBuffer out =
+                ByteBuffer.allocate((int) entriesSize + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        for (byte[] entry : rawEntries) {
+            V4Signature.writeBytes(out, entry);
+        }
+        out.putInt((int) entriesSize);
+        out.putLong(EXTENSION_REGION_MAGIC);
+        return out.array();
+    }
+
+    private static byte[] serializeEntryV1Payload(EntryV1 entry) {
+        byte[] region = V4ExtensionRegion.serialize(Collections.singletonList(entry));
+        // Region layout for 1 entry: uint32 entryLen || entryBytes || 12-byte trailer.
+        return Arrays.copyOfRange(region, 4, region.length - EXTENSION_TRAILER_SIZE);
+    }
+
+    @Test
+    public void testRoundTrip_singleEntry() throws Exception {
+        V4Signature.SigningInfo classical = createSigningInfo(10, 0x0103);
+        V4Signature.SigningInfo pqc = createSigningInfo(20, 0x0901);
+        EntryV1 entry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Arrays.asList(classical, pqc));
+
+        byte[] regionBytes = V4ExtensionRegion.serialize(Collections.singletonList(entry));
+        byte[] wireEntryPrefix =
+                Arrays.copyOfRange(regionBytes, 4, 4 + ENTRY_V1_PREFIX_SIZE);
+        byte[] idsigBytes = buildIdsigBytes(createLegacyV4Signature(), new byte[0], regionBytes);
+        DataSource ds = DataSources.asDataSource(ByteBuffer.wrap(idsigBytes));
+
+        Pair<V4Signature, Long> headerAndTreeEnd = V4Signature.readFrom(ds);
+        ParseResult result = V4ExtensionRegion.parse(ds, headerAndTreeEnd.getSecond());
+
+        assertTrue(result.isPresent());
+        assertFalse(result.isAbsent());
+        assertFalse(result.isMalformed());
+        assertEquals(AbsentReason.NONE, result.absentReason);
+        assertEquals(1, result.entries.size());
+
+        assertTrue(result.entries.get(0) instanceof EntryV1);
+        EntryV1 parsed = (EntryV1) result.entries.get(0);
+        assertEquals(ENTRY_VERSION_1, parsed.entryVersion);
+        assertEquals(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, parsed.blockId);
+        assertEquals(37, parsed.minSdkVersion);
+        assertEquals(Integer.MAX_VALUE, parsed.maxSdkVersion);
+        byte[] expectedPrefixBytes =
+                new byte[] {
+                    0x01, 0x00, 0x00, 0x00, // entry_version = 1
+                    (byte) 0x9f, (byte) 0xc8, (byte) 0xe1, 0x70, // block_id = 0x70e1c89f
+                    0x25, 0x00, 0x00, 0x00, // min_sdk_version = 37
+                    (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x7f, // max_sdk_version = INT_MAX
+                    0x02, 0x00, 0x00, 0x00, // signer_count = 2
+                };
+        assertArrayEquals(expectedPrefixBytes, parsed.encodePrefix());
+        assertArrayEquals(
+                V4ExtensionRegion.buildV1PrefixBytes(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 2),
+                parsed.encodePrefix());
+        assertArrayEquals(wireEntryPrefix, parsed.encodePrefix());
+        assertEquals(2, parsed.signingInfos.size());
+        assertArrayEquals(classical.toByteArray(), parsed.signingInfos.get(0).toByteArray());
+        assertArrayEquals(pqc.toByteArray(), parsed.signingInfos.get(1).toByteArray());
+    }
+
+    @Test
+    public void testRoundTrip_threeEntries() throws Exception {
+        EntryV1 e1 =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                        35,
+                        37,
+                        Collections.singletonList(createSigningInfo(1, 0x0103)));
+        EntryV1 e2 =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                        38,
+                        Integer.MAX_VALUE,
+                        Collections.singletonList(createSigningInfo(2, 0x0104)));
+        EntryV1 e3 =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Arrays.asList(createSigningInfo(3, 0x0103), createSigningInfo(4, 0x0901)));
+
+        byte[] regionBytes = V4ExtensionRegion.serialize(Arrays.asList(e1, e2, e3));
+        byte[] idsigBytes =
+                buildIdsigBytes(createLegacyV4Signature(), new byte[4096], regionBytes);
+        DataSource ds = DataSources.asDataSource(ByteBuffer.wrap(idsigBytes));
+
+        Pair<V4Signature, Long> headerAndTreeEnd = V4Signature.readFrom(ds);
+        ParseResult result = V4ExtensionRegion.parse(ds, headerAndTreeEnd.getSecond());
+
+        assertTrue(result.isPresent());
+        assertEquals(3, result.entries.size());
+        assertTrue(result.entries.get(0) instanceof EntryV1);
+        assertTrue(result.entries.get(1) instanceof EntryV1);
+        assertTrue(result.entries.get(2) instanceof EntryV1);
+        assertEquals(APK_SIGNATURE_SCHEME_V31_BLOCK_ID, result.entries.get(0).blockId);
+        assertEquals(35, result.entries.get(0).minSdkVersion);
+        assertEquals(37, result.entries.get(0).maxSdkVersion);
+        assertEquals(APK_SIGNATURE_SCHEME_V31_BLOCK_ID, result.entries.get(1).blockId);
+        assertEquals(38, result.entries.get(1).minSdkVersion);
+        assertEquals(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, result.entries.get(2).blockId);
+        assertEquals(2, ((EntryV1) result.entries.get(2)).signingInfos.size());
+    }
+
+    @Test
+    public void testRoundTrip_nonEmptyAdditionalDataAccepted() throws Exception {
+        byte[] additionalData = new byte[] {0x11, 0x22, 0x33, 0x44, 0x55};
+        V4Signature.SigningInfo withAdditionalData =
+                new V4Signature.SigningInfo(
+                        new byte[] {1, 2, 3},
+                        new byte[] {0x30, 0x01, 0x02},
+                        additionalData,
+                        new byte[] {0x04, 0x05},
+                        0x0103,
+                        new byte[] {0x06, 0x07, 0x08});
+        EntryV1 entry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Collections.singletonList(withAdditionalData));
+
+        byte[] regionBytes = V4ExtensionRegion.serialize(Collections.singletonList(entry));
+        byte[] idsigBytes = buildIdsigBytes(createLegacyV4Signature(), new byte[0], regionBytes);
+        DataSource ds = DataSources.asDataSource(ByteBuffer.wrap(idsigBytes));
+
+        Pair<V4Signature, Long> headerAndTreeEnd = V4Signature.readFrom(ds);
+        ParseResult result = V4ExtensionRegion.parse(ds, headerAndTreeEnd.getSecond());
+        assertTrue(result.isPresent());
+        assertEquals(1, result.entries.size());
+        assertTrue(result.entries.get(0) instanceof EntryV1);
+        EntryV1 parsed = (EntryV1) result.entries.get(0);
+        assertEquals(1, parsed.signingInfos.size());
+        assertArrayEquals(additionalData, parsed.signingInfos.get(0).additionalData);
+    }
+
+    @Test
+    public void testParse_noTrailerAndShortFiles() throws Exception {
+        // File without a trailer (legacy .idsig with tree).
+        byte[] legacyWithTree = buildIdsigBytes(createLegacyV4Signature(), new byte[128], null);
+        DataSource dsWithTree = DataSources.asDataSource(ByteBuffer.wrap(legacyWithTree));
+        Pair<V4Signature, Long> parsedWithTree = V4Signature.readFrom(dsWithTree);
+        ParseResult res1 = V4ExtensionRegion.parse(dsWithTree, parsedWithTree.getSecond());
+        assertTrue(res1.isAbsent());
+        assertFalse(res1.isMalformed());
+        assertEquals(AbsentReason.NO_TRAILER, res1.absentReason);
+
+        // Header-only .idsig (no verity_tree field at all).
+        ByteArrayOutputStream headerOnlyOut = new ByteArrayOutputStream();
+        createLegacyV4Signature().writeTo(headerOnlyOut);
+        DataSource dsHeaderOnly =
+                DataSources.asDataSource(ByteBuffer.wrap(headerOnlyOut.toByteArray()));
+        Pair<V4Signature, Long> parsedHeaderOnly = V4Signature.readFrom(dsHeaderOnly);
+        ParseResult res2 = V4ExtensionRegion.parse(dsHeaderOnly, parsedHeaderOnly.getSecond());
+        assertTrue(res2.isAbsent());
+        assertFalse(res2.isMalformed());
+        assertEquals(AbsentReason.NO_TRAILER, res2.absentReason);
+
+        // Files shorter than 12 bytes (including empty).
+        for (int len : new int[] {0, 1, 8, 11}) {
+            DataSource shortDs = DataSources.asDataSource(ByteBuffer.wrap(new byte[len]));
+            ParseResult shortRes = V4ExtensionRegion.parse(shortDs, 0);
+            assertTrue(shortRes.isAbsent());
+            assertFalse(shortRes.isMalformed());
+            assertEquals(AbsentReason.NO_TRAILER, shortRes.absentReason);
+        }
+
+        // Trailer with mismatched magic must return NO_TRAILER without interpreting entries_size,
+        // even when entries_size holds 0 or high-bit garbage values.
+        byte[] baseIdsig = buildIdsigBytes(createLegacyV4Signature(), new byte[0], null);
+        long wrongMagic = EXTENSION_REGION_MAGIC ^ 1L;
+        for (int garbageSize : new int[] {0, 0x80000000, 0xFFFFFFF0, 0xFFFFFFFF}) {
+            ByteBuffer standaloneBuf =
+                    ByteBuffer.allocate(EXTENSION_TRAILER_SIZE).order(ByteOrder.LITTLE_ENDIAN);
+            standaloneBuf.putInt(garbageSize);
+            standaloneBuf.putLong(wrongMagic);
+            ParseResult standaloneRes =
+                    V4ExtensionRegion.parse(
+                            DataSources.asDataSource(ByteBuffer.wrap(standaloneBuf.array())), 0);
+            assertTrue(standaloneRes.isAbsent());
+            assertFalse(standaloneRes.isMalformed());
+            assertEquals(AbsentReason.NO_TRAILER, standaloneRes.absentReason);
+
+            ByteBuffer appendedBuf =
+                    ByteBuffer.allocate(baseIdsig.length + EXTENSION_TRAILER_SIZE)
+                            .order(ByteOrder.LITTLE_ENDIAN);
+            appendedBuf.put(baseIdsig);
+            appendedBuf.putInt(garbageSize);
+            appendedBuf.putLong(wrongMagic);
+            ParseResult appendedRes =
+                    V4ExtensionRegion.parse(
+                            DataSources.asDataSource(ByteBuffer.wrap(appendedBuf.array())),
+                            baseIdsig.length);
+            assertTrue(appendedRes.isAbsent());
+            assertFalse(appendedRes.isMalformed());
+            assertEquals(AbsentReason.NO_TRAILER, appendedRes.absentReason);
+        }
+    }
+
+    @Test
+    public void testFramingErrors_mapToAbsentWithReason() throws Exception {
+        byte[] baseIdsig = buildIdsigBytes(createLegacyV4Signature(), new byte[0], null);
+        long verityTreeEnd = baseIdsig.length;
+
+        // 1. ZERO_SIZE (entries_size == 0)
+        ByteBuffer zeroSizeBuf =
+                ByteBuffer.allocate(baseIdsig.length + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        zeroSizeBuf.put(baseIdsig);
+        zeroSizeBuf.putInt(0);
+        zeroSizeBuf.putLong(EXTENSION_REGION_MAGIC);
+        ParseResult zeroRes =
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(zeroSizeBuf.array())),
+                        verityTreeEnd);
+        assertTrue(zeroRes.isAbsent());
+        assertTrue(zeroRes.isMalformed());
+        assertEquals(AbsentReason.ZERO_SIZE, zeroRes.absentReason);
+
+        // 2. TOO_LARGE (entries_size == MAX_EXTENSION_REGION_SIZE + 1, and high-bit uint32 values)
+        for (int badSize :
+                new int[] {
+                    MAX_EXTENSION_REGION_SIZE + 1, 0x80000000, 0xFFFFFFF0, 0xFFFFFFFF
+                }) {
+            ByteBuffer tooLargeBuf =
+                    ByteBuffer.allocate(baseIdsig.length + EXTENSION_TRAILER_SIZE)
+                            .order(ByteOrder.LITTLE_ENDIAN);
+            tooLargeBuf.put(baseIdsig);
+            tooLargeBuf.putInt(badSize);
+            tooLargeBuf.putLong(EXTENSION_REGION_MAGIC);
+            ParseResult tooLargeRes =
+                    V4ExtensionRegion.parse(
+                            DataSources.asDataSource(ByteBuffer.wrap(tooLargeBuf.array())),
+                            verityTreeEnd);
+            assertTrue(tooLargeRes.isAbsent());
+            assertTrue(tooLargeRes.isMalformed());
+            assertEquals(AbsentReason.TOO_LARGE, tooLargeRes.absentReason);
+        }
+
+        // 3. NOT_ADJACENT (unexplained gap byte between tree and region, or entries_size > file)
+        EntryV1 validEntry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Collections.singletonList(createSigningInfo(1, 0x0103)));
+        byte[] validRegion = V4ExtensionRegion.serialize(Collections.singletonList(validEntry));
+        ByteBuffer gapBuf =
+                ByteBuffer.allocate(baseIdsig.length + 1 + validRegion.length)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        gapBuf.put(baseIdsig);
+        gapBuf.put((byte) 0xFF);
+        gapBuf.put(validRegion);
+        ParseResult gapRes =
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(gapBuf.array())), verityTreeEnd);
+        assertTrue(gapRes.isAbsent());
+        assertTrue(gapRes.isMalformed());
+        assertEquals(AbsentReason.NOT_ADJACENT, gapRes.absentReason);
+
+        // 3b. NOT_ADJACENT when entries_size > fileSize (regionStart < 0).
+        ByteBuffer entriesSizeExceedsFileBuf =
+                ByteBuffer.allocate(baseIdsig.length + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        entriesSizeExceedsFileBuf.put(baseIdsig);
+        entriesSizeExceedsFileBuf.putInt(baseIdsig.length + 100);
+        entriesSizeExceedsFileBuf.putLong(EXTENSION_REGION_MAGIC);
+        ParseResult entriesSizeExceedsFileRes =
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(
+                                ByteBuffer.wrap(entriesSizeExceedsFileBuf.array())),
+                        verityTreeEnd);
+        assertTrue(entriesSizeExceedsFileRes.isAbsent());
+        assertEquals(AbsentReason.NOT_ADJACENT, entriesSizeExceedsFileRes.absentReason);
+
+        // 4. ENTRY_OVERRUN (entry outer length runs past end of region)
+        ByteBuffer overrunBuf =
+                ByteBuffer.allocate(baseIdsig.length + 4 + 20 + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        overrunBuf.put(baseIdsig);
+        overrunBuf.putInt(21); // claims 21 bytes, only 20 present
+        overrunBuf.put(new byte[20]);
+        overrunBuf.putInt(24);
+        overrunBuf.putLong(EXTENSION_REGION_MAGIC);
+        ParseResult overrunRes =
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(overrunBuf.array())),
+                        verityTreeEnd);
+        assertTrue(overrunRes.isAbsent());
+        assertTrue(overrunRes.isMalformed());
+        assertEquals(AbsentReason.ENTRY_OVERRUN, overrunRes.absentReason);
+
+        // 4b. ENTRY_OVERRUN when entries_size is 1..3 bytes (< 4 bytes remaining in Pass 1).
+        for (int partialLen : new int[] {1, 2, 3}) {
+            ByteBuffer partialEntryLenBuf =
+                    ByteBuffer.allocate(baseIdsig.length + partialLen + EXTENSION_TRAILER_SIZE)
+                            .order(ByteOrder.LITTLE_ENDIAN);
+            partialEntryLenBuf.put(baseIdsig);
+            partialEntryLenBuf.put(new byte[partialLen]);
+            partialEntryLenBuf.putInt(partialLen);
+            partialEntryLenBuf.putLong(EXTENSION_REGION_MAGIC);
+            ParseResult partialRes =
+                    V4ExtensionRegion.parse(
+                            DataSources.asDataSource(ByteBuffer.wrap(partialEntryLenBuf.array())),
+                            verityTreeEnd);
+            assertTrue(partialRes.isAbsent());
+            assertEquals(AbsentReason.ENTRY_OVERRUN, partialRes.absentReason);
+        }
+
+        // 4c. ENTRY_OVERRUN when outer entryLen has high bit set (negative int32).
+        ByteBuffer negEntryLenBuf =
+                ByteBuffer.allocate(baseIdsig.length + 4 + 20 + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        negEntryLenBuf.put(baseIdsig);
+        negEntryLenBuf.putInt(0x80000000);
+        negEntryLenBuf.put(new byte[20]);
+        negEntryLenBuf.putInt(24);
+        negEntryLenBuf.putLong(EXTENSION_REGION_MAGIC);
+        ParseResult negEntryLenRes =
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(negEntryLenBuf.array())),
+                        verityTreeEnd);
+        assertTrue(negEntryLenRes.isAbsent());
+        assertEquals(AbsentReason.ENTRY_OVERRUN, negEntryLenRes.absentReason);
+
+        // 5. ENTRY_TOO_SHORT (entry length < 16 bytes)
+        ByteBuffer shortEntryBuf =
+                ByteBuffer.allocate(baseIdsig.length + 4 + 15 + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        shortEntryBuf.put(baseIdsig);
+        shortEntryBuf.putInt(15);
+        shortEntryBuf.put(new byte[15]);
+        shortEntryBuf.putInt(19);
+        shortEntryBuf.putLong(EXTENSION_REGION_MAGIC);
+        ParseResult shortEntryRes =
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(shortEntryBuf.array())),
+                        verityTreeEnd);
+        assertTrue(shortEntryRes.isAbsent());
+        assertTrue(shortEntryRes.isMalformed());
+        assertEquals(AbsentReason.ENTRY_TOO_SHORT, shortEntryRes.absentReason);
+    }
+
+    @Test
+    public void testUnsupportedEntryVersion_skippedAndPreservesOrder() throws Exception {
+        byte[] malformedBody = new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 1};
+        byte[] oversizedBody = new byte[300 * 1024]; // > MAX_EXTENSION_ENTRY_SIZE (256 KiB)
+        Arrays.fill(oversizedBody, (byte) 0x5A);
+
+        byte[] rawV2Alone =
+                buildRawEntryBytes(
+                        2,
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        39,
+                        Integer.MAX_VALUE,
+                        malformedBody);
+        byte[] rawV2Oversized =
+                buildRawEntryBytes(
+                        2,
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        39,
+                        Integer.MAX_VALUE,
+                        oversizedBody);
+        byte[] rawV0Empty =
+                buildRawEntryBytes(0, APK_SIGNATURE_SCHEME_V31_BLOCK_ID, 40, 42, new byte[0]);
+
+        EntryV1 v1First =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                        35,
+                        37,
+                        Collections.singletonList(createSigningInfo(5, 0x0103)));
+        EntryV1 v1Second =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Collections.singletonList(createSigningInfo(6, 0x0104)));
+        byte[] v1FirstRaw = serializeEntryV1Payload(v1First);
+        byte[] v1SecondRaw = serializeEntryV1Payload(v1Second);
+
+        // 1. Unsupported entry alone (malformed body is never parsed).
+        byte[] aloneIdsig =
+                buildIdsigBytes(
+                        createLegacyV4Signature(),
+                        new byte[0],
+                        buildRawRegionBytes(Collections.singletonList(rawV2Alone)));
+        DataSource aloneDs = DataSources.asDataSource(ByteBuffer.wrap(aloneIdsig));
+        ParseResult aloneRes =
+                V4ExtensionRegion.parse(aloneDs, V4Signature.readFrom(aloneDs).getSecond());
+        assertTrue(aloneRes.isPresent());
+        assertEquals(1, aloneRes.entries.size());
+        assertTrue(aloneRes.entries.get(0) instanceof UnsupportedEntry);
+        Entry parsedAlone = aloneRes.entries.get(0);
+        assertEquals(2, parsedAlone.entryVersion);
+        assertEquals(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, parsedAlone.blockId);
+        assertEquals(39, parsedAlone.minSdkVersion);
+        assertEquals(Integer.MAX_VALUE, parsedAlone.maxSdkVersion);
+
+        // 2. Oversized unsupported entry (> 256 KiB) before a v1 entry.
+        byte[] beforeIdsig =
+                buildIdsigBytes(
+                        createLegacyV4Signature(),
+                        new byte[0],
+                        buildRawRegionBytes(Arrays.asList(rawV2Oversized, v1SecondRaw)));
+        DataSource beforeDs = DataSources.asDataSource(ByteBuffer.wrap(beforeIdsig));
+        ParseResult beforeRes =
+                V4ExtensionRegion.parse(beforeDs, V4Signature.readFrom(beforeDs).getSecond());
+        assertTrue(beforeRes.isPresent());
+        assertEquals(2, beforeRes.entries.size());
+        assertTrue(beforeRes.entries.get(0) instanceof UnsupportedEntry);
+        assertEquals(2, beforeRes.entries.get(0).entryVersion);
+        assertEquals(39, beforeRes.entries.get(0).minSdkVersion);
+        assertTrue(beforeRes.entries.get(1) instanceof EntryV1);
+        assertEquals(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, beforeRes.entries.get(1).blockId);
+        assertEquals(1, ((EntryV1) beforeRes.entries.get(1)).signingInfos.size());
+
+        // 3. Unsupported entry after a v1 entry.
+        byte[] afterIdsig =
+                buildIdsigBytes(
+                        createLegacyV4Signature(),
+                        new byte[0],
+                        buildRawRegionBytes(Arrays.asList(v1FirstRaw, rawV0Empty)));
+        DataSource afterDs = DataSources.asDataSource(ByteBuffer.wrap(afterIdsig));
+        ParseResult afterRes =
+                V4ExtensionRegion.parse(afterDs, V4Signature.readFrom(afterDs).getSecond());
+        assertTrue(afterRes.isPresent());
+        assertEquals(2, afterRes.entries.size());
+        assertTrue(afterRes.entries.get(0) instanceof EntryV1);
+        assertEquals(35, afterRes.entries.get(0).minSdkVersion);
+        assertTrue(afterRes.entries.get(1) instanceof UnsupportedEntry);
+        assertEquals(0, afterRes.entries.get(1).entryVersion);
+        assertEquals(40, afterRes.entries.get(1).minSdkVersion);
+        assertEquals(42, afterRes.entries.get(1).maxSdkVersion);
+
+        // 4. Interleaved [EntryV1, UnsupportedEntry, EntryV1] preserves exact file order and types.
+        byte[] interleavedIdsig =
+                buildIdsigBytes(
+                        createLegacyV4Signature(),
+                        new byte[0],
+                        buildRawRegionBytes(Arrays.asList(v1FirstRaw, rawV2Alone, v1SecondRaw)));
+        DataSource interleavedDs = DataSources.asDataSource(ByteBuffer.wrap(interleavedIdsig));
+        ParseResult interleavedRes =
+                V4ExtensionRegion.parse(
+                        interleavedDs, V4Signature.readFrom(interleavedDs).getSecond());
+        assertTrue(interleavedRes.isPresent());
+        assertEquals(3, interleavedRes.entries.size());
+        assertTrue(interleavedRes.entries.get(0) instanceof EntryV1);
+        assertTrue(interleavedRes.entries.get(1) instanceof UnsupportedEntry);
+        assertTrue(interleavedRes.entries.get(2) instanceof EntryV1);
+        assertEquals(35, interleavedRes.entries.get(0).minSdkVersion);
+        assertEquals(2, interleavedRes.entries.get(1).entryVersion);
+        assertEquals(37, interleavedRes.entries.get(2).minSdkVersion);
+        assertArrayEquals(
+                v1Second.encodePrefix(), ((EntryV1) interleavedRes.entries.get(2)).encodePrefix());
+    }
+
+    @Test
+    public void testEntryCountBoundaries_64And65Entries() throws Exception {
+        List<EntryV1> entries64 = new ArrayList<>(MAX_EXTENSION_ENTRIES);
+        for (int i = 0; i < MAX_EXTENSION_ENTRIES; i++) {
+            entries64.add(
+                    new EntryV1(
+                            APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37 + i,
+                            37 + i,
+                            Collections.singletonList(createSigningInfo(i, 0x0103))));
+        }
+
+        byte[] region64 = V4ExtensionRegion.serialize(entries64);
+        byte[] idsig64 = buildIdsigBytes(createLegacyV4Signature(), new byte[0], region64);
+        DataSource ds64 = DataSources.asDataSource(ByteBuffer.wrap(idsig64));
+        Pair<V4Signature, Long> header64 = V4Signature.readFrom(ds64);
+        ParseResult res64 = V4ExtensionRegion.parse(ds64, header64.getSecond());
+        assertTrue(res64.isPresent());
+        assertEquals(MAX_EXTENSION_ENTRIES, res64.entries.size());
+
+        // 65 entries: rejected by serialize() and rejected as TOO_MANY_ENTRIES by parse().
+        List<EntryV1> entries65 = new ArrayList<>(entries64);
+        entries65.add(
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        200,
+                        200,
+                        Collections.singletonList(createSigningInfo(99, 0x0103))));
+        try {
+            V4ExtensionRegion.serialize(entries65);
+            fail("Expected IllegalArgumentException for 65 entries");
+        } catch (IllegalArgumentException expected) {
+        }
+
+        // 64 v1 entries + 1 unsupported entry = 65 total -> TOO_MANY_ENTRIES (unsupported entries
+        // count toward MAX_EXTENSION_ENTRIES).
+        List<byte[]> mixed65 = new ArrayList<>(65);
+        for (EntryV1 e : entries64) {
+            mixed65.add(serializeEntryV1Payload(e));
+        }
+        mixed65.add(
+                buildRawEntryBytes(2, APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 200, 200, new byte[0]));
+        byte[] idsigMixed65 =
+                buildIdsigBytes(
+                        createLegacyV4Signature(), new byte[0], buildRawRegionBytes(mixed65));
+        DataSource dsMixed65 = DataSources.asDataSource(ByteBuffer.wrap(idsigMixed65));
+        ParseResult resMixed65 =
+                V4ExtensionRegion.parse(dsMixed65, V4Signature.readFrom(dsMixed65).getSecond());
+        assertTrue(resMixed65.isAbsent());
+        assertEquals(AbsentReason.TOO_MANY_ENTRIES, resMixed65.absentReason);
+
+        // Hand-craft a 65 unsupported-entry region to verify parse() returns TOO_MANY_ENTRIES.
+        byte[] baseIdsig = buildIdsigBytes(createLegacyV4Signature(), new byte[0], null);
+        int singleUnknownEntrySize = 4 + ENTRY_SELECTION_PREFIX_SIZE;
+        long entriesSize65 = 65L * singleUnknownEntrySize;
+        ByteBuffer buf65 =
+                ByteBuffer.allocate(
+                                baseIdsig.length + (int) entriesSize65 + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        buf65.put(baseIdsig);
+        for (int i = 0; i < 65; i++) {
+            buf65.putInt(ENTRY_SELECTION_PREFIX_SIZE);
+            buf65.putInt(2); // entry_version = 2
+            buf65.putInt(APK_SIGNATURE_SCHEME_V32_BLOCK_ID);
+            buf65.putInt(37 + i);
+            buf65.putInt(37 + i);
+        }
+        buf65.putInt((int) entriesSize65);
+        buf65.putLong(EXTENSION_REGION_MAGIC);
+
+        ParseResult res65 =
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(buf65.array())),
+                        baseIdsig.length);
+        assertTrue(res65.isAbsent());
+        assertEquals(AbsentReason.TOO_MANY_ENTRIES, res65.absentReason);
+    }
+
+    @Test
+    public void testRegionSizeBoundary_1MiB() throws Exception {
+        // Construct two unsupported entries whose total entries_size (including 4-byte outer
+        // lengths) equals exactly MAX_EXTENSION_REGION_SIZE (1 MiB). Unsupported entries skip
+        // MAX_EXTENSION_ENTRY_SIZE (256 KiB) but still count toward MAX_EXTENSION_REGION_SIZE.
+        int firstEntryTotal = 512 * 1024; // 4-byte outer length + (512KB - 4) payload
+        int secondEntryTotal = MAX_EXTENSION_REGION_SIZE - firstEntryTotal;
+        byte[] body1 = new byte[firstEntryTotal - 4 - ENTRY_SELECTION_PREFIX_SIZE];
+        byte[] body2 = new byte[secondEntryTotal - 4 - ENTRY_SELECTION_PREFIX_SIZE];
+        byte[] e1 = buildRawEntryBytes(2, APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 38, 38, body1);
+        byte[] e2 = buildRawEntryBytes(2, APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 39, 39, body2);
+
+        byte[] regionExact = buildRawRegionBytes(Arrays.asList(e1, e2));
+        assertEquals(MAX_EXTENSION_REGION_SIZE + EXTENSION_TRAILER_SIZE, regionExact.length);
+
+        byte[] idsigExact = buildIdsigBytes(createLegacyV4Signature(), new byte[0], regionExact);
+        DataSource dsExact = DataSources.asDataSource(ByteBuffer.wrap(idsigExact));
+        Pair<V4Signature, Long> headerExact = V4Signature.readFrom(dsExact);
+        ParseResult resExact = V4ExtensionRegion.parse(dsExact, headerExact.getSecond());
+        assertTrue(resExact.isPresent());
+        assertEquals(2, resExact.entries.size());
+        assertTrue(resExact.entries.get(0) instanceof UnsupportedEntry);
+        assertTrue(resExact.entries.get(1) instanceof UnsupportedEntry);
+
+        // 1 byte over 1 MiB must be rejected by parse() as TOO_LARGE.
+        byte[] e2TooBig =
+                buildRawEntryBytes(
+                        2, APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 39, 39, new byte[body2.length + 1]);
+        byte[] idsigTooBig =
+                buildIdsigBytes(
+                        createLegacyV4Signature(),
+                        new byte[0],
+                        buildRawRegionBytes(Arrays.asList(e1, e2TooBig)));
+        DataSource dsTooBig = DataSources.asDataSource(ByteBuffer.wrap(idsigTooBig));
+        ParseResult resTooBig =
+                V4ExtensionRegion.parse(dsTooBig, V4Signature.readFrom(dsTooBig).getSecond());
+        assertTrue(resTooBig.isAbsent());
+        assertEquals(AbsentReason.TOO_LARGE, resTooBig.absentReason);
+
+        // serialize() must also reject v1 regions exceeding 1 MiB even when each entry <= 256 KiB.
+        byte[] largeCert = new byte[220 * 1024];
+        List<EntryV1> over1MiBEntries = new ArrayList<>(5);
+        for (int i = 0; i < 5; i++) {
+            V4Signature.SigningInfo largeSi =
+                    new V4Signature.SigningInfo(
+                            new byte[32],
+                            largeCert,
+                            new byte[0],
+                            new byte[32],
+                            0x0103,
+                            new byte[64]);
+            over1MiBEntries.add(
+                    new EntryV1(
+                            APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37 + i,
+                            37 + i,
+                            Collections.singletonList(largeSi)));
+        }
+        try {
+            V4ExtensionRegion.serialize(over1MiBEntries);
+            fail("Expected IllegalArgumentException for > 1 MiB v1 region");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("entries_size"));
+        }
+    }
+
+    @Test
+    public void testStrictV1Parsing_rejectsLeftoverBytesAndOversizedEntry() throws Exception {
+        byte[] baseIdsig = buildIdsigBytes(createLegacyV4Signature(), new byte[0], null);
+        V4Signature.SigningInfo si = createSigningInfo(1, 0x0103);
+        byte[] siBytes = si.toByteArray();
+
+        // 1. Leftover byte inside a SigningInfo slice.
+        byte[] siWithTrailingByte = Arrays.copyOf(siBytes, siBytes.length + 1);
+        int entryLen1 = ENTRY_V1_PREFIX_SIZE + 4 + siWithTrailingByte.length;
+        ByteBuffer buf1 =
+                ByteBuffer.allocate(baseIdsig.length + 4 + entryLen1 + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        buf1.put(baseIdsig);
+        buf1.putInt(entryLen1);
+        buf1.put(
+                V4ExtensionRegion.buildV1PrefixBytes(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+        V4Signature.writeBytes(buf1, siWithTrailingByte);
+        buf1.putInt(4 + entryLen1);
+        buf1.putLong(EXTENSION_REGION_MAGIC);
+        try {
+            V4ExtensionRegion.parse(
+                    DataSources.asDataSource(ByteBuffer.wrap(buf1.array())), baseIdsig.length);
+            fail("Expected IOException for leftover bytes in SigningInfo");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Leftover bytes in V4.2 SigningInfo"));
+        }
+
+        // 2. Leftover byte inside an Entry after signing_info[].
+        int entryLen2 = ENTRY_V1_PREFIX_SIZE + 4 + siBytes.length + 1;
+        ByteBuffer buf2 =
+                ByteBuffer.allocate(baseIdsig.length + 4 + entryLen2 + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        buf2.put(baseIdsig);
+        buf2.putInt(entryLen2);
+        buf2.put(
+                V4ExtensionRegion.buildV1PrefixBytes(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+        V4Signature.writeBytes(buf2, siBytes);
+        buf2.put((byte) 0x00);
+        buf2.putInt(4 + entryLen2);
+        buf2.putLong(EXTENSION_REGION_MAGIC);
+        try {
+            V4ExtensionRegion.parse(
+                    DataSources.asDataSource(ByteBuffer.wrap(buf2.array())), baseIdsig.length);
+            fail("Expected IOException for leftover bytes in Entry");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Leftover bytes in V4.2 entry"));
+        }
+
+        // 3. Oversized v1 entry (> MAX_EXTENSION_ENTRY_SIZE).
+        int oversizedEntryLen = MAX_EXTENSION_ENTRY_SIZE + 1;
+        ByteBuffer buf3 =
+                ByteBuffer.allocate(
+                                baseIdsig.length + 4 + oversizedEntryLen + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        buf3.put(baseIdsig);
+        buf3.putInt(oversizedEntryLen);
+        buf3.put(
+                V4ExtensionRegion.buildV1PrefixBytes(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+        buf3.put(new byte[oversizedEntryLen - ENTRY_V1_PREFIX_SIZE]);
+        buf3.putInt(4 + oversizedEntryLen);
+        buf3.putLong(EXTENSION_REGION_MAGIC);
+        try {
+            V4ExtensionRegion.parse(
+                    DataSources.asDataSource(ByteBuffer.wrap(buf3.array())), baseIdsig.length);
+            fail("Expected IOException for oversized v1 entry");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("exceeds maximum"));
+        }
+
+        // 4. Version 1 entry of 16..19 bytes (passes Pass 1 >= 16 check, fails Pass 2 < 20 check).
+        for (int v1ShortLen : new int[] {16, 17, 18, 19}) {
+            ByteBuffer shortV1Buf =
+                    ByteBuffer.allocate(baseIdsig.length + 4 + v1ShortLen + EXTENSION_TRAILER_SIZE)
+                            .order(ByteOrder.LITTLE_ENDIAN);
+            shortV1Buf.put(baseIdsig);
+            shortV1Buf.putInt(v1ShortLen);
+            shortV1Buf.putInt(ENTRY_VERSION_1);
+            shortV1Buf.putInt(APK_SIGNATURE_SCHEME_V32_BLOCK_ID);
+            shortV1Buf.putInt(37);
+            shortV1Buf.putInt(Integer.MAX_VALUE);
+            shortV1Buf.put(new byte[v1ShortLen - ENTRY_SELECTION_PREFIX_SIZE]);
+            shortV1Buf.putInt(4 + v1ShortLen);
+            shortV1Buf.putLong(EXTENSION_REGION_MAGIC);
+            try {
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(shortV1Buf.array())),
+                        baseIdsig.length);
+                fail("Expected IOException for short v1 entry of length " + v1ShortLen);
+            } catch (IOException expected) {
+                assertTrue(
+                        expected.getMessage(),
+                        expected.getMessage().contains("entry too short"));
+            }
+        }
+
+        // 5. Version 1 entry with signer_count == 0 or huge signer_count.
+        for (int badSignerCount : new int[] {0, -1, 1000}) {
+            int entryLenBadCount = ENTRY_V1_PREFIX_SIZE + 4 + siBytes.length;
+            ByteBuffer badCountBuf =
+                    ByteBuffer.allocate(
+                                    baseIdsig.length
+                                            + 4
+                                            + entryLenBadCount
+                                            + EXTENSION_TRAILER_SIZE)
+                            .order(ByteOrder.LITTLE_ENDIAN);
+            badCountBuf.put(baseIdsig);
+            badCountBuf.putInt(entryLenBadCount);
+            badCountBuf.put(
+                    V4ExtensionRegion.buildV1PrefixBytes(
+                            APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            badSignerCount));
+            V4Signature.writeBytes(badCountBuf, siBytes);
+            badCountBuf.putInt(4 + entryLenBadCount);
+            badCountBuf.putLong(EXTENSION_REGION_MAGIC);
+            try {
+                V4ExtensionRegion.parse(
+                        DataSources.asDataSource(ByteBuffer.wrap(badCountBuf.array())),
+                        baseIdsig.length);
+                fail("Expected IOException for bad signer_count " + badSignerCount);
+            } catch (IOException expected) {
+                assertTrue(
+                        expected.getMessage(),
+                        expected.getMessage().contains("Invalid V4.2 entry signer_count"));
+            }
+        }
+
+        // 6. Version 1 entry with minSdkVersion > maxSdkVersion throws IOException (not
+        // IllegalArgumentException).
+        int entryLenMinGtMax = ENTRY_V1_PREFIX_SIZE + 4 + siBytes.length;
+        ByteBuffer minGtMaxBuf =
+                ByteBuffer.allocate(
+                                baseIdsig.length + 4 + entryLenMinGtMax + EXTENSION_TRAILER_SIZE)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        minGtMaxBuf.put(baseIdsig);
+        minGtMaxBuf.putInt(entryLenMinGtMax);
+        minGtMaxBuf.put(
+                V4ExtensionRegion.buildV1PrefixBytes(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 39, 38, 1));
+        V4Signature.writeBytes(minGtMaxBuf, siBytes);
+        minGtMaxBuf.putInt(4 + entryLenMinGtMax);
+        minGtMaxBuf.putLong(EXTENSION_REGION_MAGIC);
+        try {
+            V4ExtensionRegion.parse(
+                    DataSources.asDataSource(ByteBuffer.wrap(minGtMaxBuf.array())),
+                    baseIdsig.length);
+            fail("Expected IOException for v1 entry with minSdkVersion > maxSdkVersion");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("minSdkVersion"));
+        }
+
+        // 7. Two v1 entries with overlapping SDK ranges for the same blockId still parse cleanly
+        // (cross-entry overlap rules are enforced by ApkVerifier, not parse()).
+        EntryV1 overlap1 =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                        35,
+                        38,
+                        Collections.singletonList(createSigningInfo(11, 0x0103)));
+        EntryV1 overlap2 =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                        38,
+                        40,
+                        Collections.singletonList(createSigningInfo(12, 0x0103)));
+        byte[] overlapIdsig =
+                buildIdsigBytes(
+                        createLegacyV4Signature(),
+                        new byte[0],
+                        buildRawRegionBytes(
+                                Arrays.asList(
+                                        serializeEntryV1Payload(overlap1),
+                                        serializeEntryV1Payload(overlap2))));
+        DataSource overlapDs = DataSources.asDataSource(ByteBuffer.wrap(overlapIdsig));
+        ParseResult overlapRes =
+                V4ExtensionRegion.parse(overlapDs, V4Signature.readFrom(overlapDs).getSecond());
+        assertTrue(overlapRes.isPresent());
+        assertEquals(2, overlapRes.entries.size());
+        assertTrue(overlapRes.entries.get(0) instanceof EntryV1);
+        assertTrue(overlapRes.entries.get(1) instanceof EntryV1);
+    }
+
+    @Test
+    public void testReadFromDataSource_truncatedTreeReturnsMinusOneAndMapsToNotAdjacent()
+            throws Exception {
+        ByteArrayOutputStream headerOut = new ByteArrayOutputStream();
+        createLegacyV4Signature().writeTo(headerOut);
+        byte[] headerBytes = headerOut.toByteArray();
+
+        EntryV1 validEntry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Collections.singletonList(createSigningInfo(1, 0x0103)));
+        byte[] validRegion = V4ExtensionRegion.serialize(Collections.singletonList(validEntry));
+
+        // Declare a verity_tree length larger than the remaining file bytes.
+        ByteBuffer truncatedTreeBuf =
+                ByteBuffer.allocate(headerBytes.length + 4 + validRegion.length)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        truncatedTreeBuf.put(headerBytes);
+        truncatedTreeBuf.putInt(validRegion.length + 4096);
+        truncatedTreeBuf.put(validRegion);
+
+        DataSource ds = DataSources.asDataSource(ByteBuffer.wrap(truncatedTreeBuf.array()));
+        Pair<V4Signature, Long> headerAndTreeEnd = V4Signature.readFrom(ds);
+        assertEquals(-1L, headerAndTreeEnd.getSecond().longValue());
+
+        ParseResult res = V4ExtensionRegion.parse(ds, headerAndTreeEnd.getSecond());
+        assertTrue(res.isAbsent());
+        assertEquals(AbsentReason.NOT_ADJACENT, res.absentReason);
+
+        // High-bit uint32 verity_tree lengths (0x80000000, 0xFFFFFFFF) are widened as unsigned:
+        // on a small file they exceed remaining bytes and return -1L -> NOT_ADJACENT.
+        for (int highBitTreeLen : new int[] {0x80000000, 0xFFFFFFFF}) {
+            ByteBuffer highBitBuf =
+                    ByteBuffer.allocate(headerBytes.length + 4 + validRegion.length)
+                            .order(ByteOrder.LITTLE_ENDIAN);
+            highBitBuf.put(headerBytes);
+            highBitBuf.putInt(highBitTreeLen);
+            highBitBuf.put(validRegion);
+            DataSource highBitDs = DataSources.asDataSource(ByteBuffer.wrap(highBitBuf.array()));
+            Pair<V4Signature, Long> highBitPair = V4Signature.readFrom(highBitDs);
+            assertEquals(-1L, highBitPair.getSecond().longValue());
+            ParseResult highBitRes = V4ExtensionRegion.parse(highBitDs, highBitPair.getSecond());
+            assertTrue(highBitRes.isAbsent());
+            assertEquals(AbsentReason.NOT_ADJACENT, highBitRes.absentReason);
+        }
+
+        // On a > 2 GiB DataSource, an unsigned uint32 treeLength of 0x80000000 (2 GiB) is accepted
+        // without allocating the tree and returns the exact unsigned end offset.
+        ByteBuffer largeTreePrefixBuf =
+                ByteBuffer.allocate(headerBytes.length + 4).order(ByteOrder.LITTLE_ENDIAN);
+        largeTreePrefixBuf.put(headerBytes);
+        largeTreePrefixBuf.putInt(0x80000000);
+        byte[] largeTreePrefix = largeTreePrefixBuf.array();
+        long unsignedTreeLen = Integer.toUnsignedLong(0x80000000);
+        long virtualFileSize = largeTreePrefix.length + unsignedTreeLen;
+        DataSource largeVirtualDs = createPrefixBackedDataSource(largeTreePrefix, virtualFileSize);
+        Pair<V4Signature, Long> largeTreePair = V4Signature.readFrom(largeVirtualDs);
+        assertEquals(virtualFileSize, largeTreePair.getSecond().longValue());
+
+        // Header-only .idsig (omitting the 4-byte verity_tree length field) with an extension
+        // region appended directly must report NOT_ADJACENT.
+        ByteBuffer missingTreeLenBuf =
+                ByteBuffer.allocate(headerBytes.length + validRegion.length)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        missingTreeLenBuf.put(headerBytes);
+        missingTreeLenBuf.put(validRegion);
+        DataSource missingTreeLenDs =
+                DataSources.asDataSource(ByteBuffer.wrap(missingTreeLenBuf.array()));
+        Pair<V4Signature, Long> missingTreeLenPair = V4Signature.readFrom(missingTreeLenDs);
+        ParseResult missingTreeLenRes =
+                V4ExtensionRegion.parse(missingTreeLenDs, missingTreeLenPair.getSecond());
+        assertTrue(missingTreeLenRes.isAbsent());
+        assertEquals(AbsentReason.NOT_ADJACENT, missingTreeLenRes.absentReason);
+
+        // INCFS_MAX_SIGNATURE_SIZE (8096) combined cap on hashingInfo + signingInfos in
+        // readFrom(DataSource):
+        // (a) hashingInfo == 8097 rejected.
+        DataSource hashing8097Ds = buildHeaderDataSource(8097, 0);
+        try {
+            V4Signature.readFrom(hashing8097Ds);
+            fail("Expected IOException for hashingInfo length 8097");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Signature is too long"));
+        }
+
+        // (b) hashingInfo (4096) + signingInfos (4001) == 8097 rejected.
+        DataSource combined8097Ds = buildHeaderDataSource(4096, 4001);
+        try {
+            V4Signature.readFrom(combined8097Ds);
+            fail("Expected IOException for combined header payload length 8097");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Signature is too long"));
+        }
+
+        // (c) hashingInfo (4096) + signingInfos (4000) == 8096 accepted.
+        DataSource combined8096Ds = buildHeaderDataSource(4096, 4000);
+        Pair<V4Signature, Long> combined8096Pair = V4Signature.readFrom(combined8096Ds);
+        assertEquals(4096, combined8096Pair.getFirst().hashingInfo.length);
+        assertEquals(4000, combined8096Pair.getFirst().signingInfos.length);
+
+        // (d) Huge declared hashingInfo length (0x7FFFFFFF) on a 3 GiB virtual DataSource is
+        // rejected before allocating.
+        ByteBuffer hugeHeaderPrefix = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN);
+        hugeHeaderPrefix.putInt(V4Signature.CURRENT_VERSION);
+        hugeHeaderPrefix.putInt(Integer.MAX_VALUE);
+        DataSource hugeHeaderDs =
+                createPrefixBackedDataSource(hugeHeaderPrefix.array(), 3L * 1024 * 1024 * 1024);
+        try {
+            V4Signature.readFrom(hugeHeaderDs);
+            fail("Expected IOException for 0x7FFFFFFF hashingInfo length");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Signature is too long"));
+        }
+    }
+
+    private static DataSource buildHeaderDataSource(int hashingInfoLen, int signingInfosLen) {
+        ByteBuffer buf =
+                ByteBuffer.allocate(4 + 4 + hashingInfoLen + 4 + signingInfosLen)
+                        .order(ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(V4Signature.CURRENT_VERSION);
+        buf.putInt(hashingInfoLen);
+        buf.position(buf.position() + hashingInfoLen);
+        buf.putInt(signingInfosLen);
+        buf.position(buf.position() + signingInfosLen);
+        return DataSources.asDataSource(ByteBuffer.wrap(buf.array()));
+    }
+
+    private static DataSource createPrefixBackedDataSource(byte[] prefix, long reportedSize) {
+        return new DataSource() {
+            @Override
+            public long size() {
+                return reportedSize;
+            }
+
+            @Override
+            public void feed(long offset, long size, DataSink sink) throws IOException {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public ByteBuffer getByteBuffer(long offset, int size) {
+                if (offset < 0 || size < 0 || offset + size > prefix.length) {
+                    throw new IndexOutOfBoundsException(
+                            "Unexpected read outside prefix: offset=" + offset + ", size=" + size);
+                }
+                return ByteBuffer.wrap(
+                        Arrays.copyOfRange(prefix, (int) offset, (int) offset + size));
+            }
+
+            @Override
+            public void copyTo(long offset, int size, ByteBuffer dest) {
+                dest.put(getByteBuffer(offset, size));
+            }
+
+            @Override
+            public DataSource slice(long offset, long size) {
+                throw new UnsupportedOperationException();
+            }
+        };
+    }
+
+    @Test
+    public void testSerialize_rejectsOverlappingSdkRangesAndOversizedV1Entry() {
+        EntryV1 a =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                        35,
+                        38,
+                        Collections.singletonList(createSigningInfo(1, 0x0103)));
+        EntryV1 b =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                        38,
+                        40,
+                        Collections.singletonList(createSigningInfo(2, 0x0103)));
+        try {
+            V4ExtensionRegion.serialize(Arrays.asList(a, b));
+            fail("Expected IllegalArgumentException for overlapping SDK ranges");
+        } catch (IllegalArgumentException expected) {
+        }
+
+        // Single v1 entry exceeding MAX_EXTENSION_ENTRY_SIZE (256 KiB).
+        V4Signature.SigningInfo oversizedSi =
+                new V4Signature.SigningInfo(
+                        new byte[32],
+                        new byte[MAX_EXTENSION_ENTRY_SIZE],
+                        new byte[0],
+                        new byte[32],
+                        0x0103,
+                        new byte[64]);
+        EntryV1 oversizedEntry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Collections.singletonList(oversizedSi));
+        try {
+            V4ExtensionRegion.serialize(Collections.singletonList(oversizedEntry));
+            fail("Expected IllegalArgumentException for oversized v1 entry");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("exceeds maximum"));
+        }
+    }
+
+    @Test
+    public void testGetSignedDataV42_layout() {
+        V4Signature.HashingInfo hashingInfo =
+                new V4Signature.HashingInfo(
+                        V4Signature.HASHING_ALGORITHM_SHA256,
+                        V4Signature.LOG2_BLOCK_SIZE_4096_BYTES,
+                        new byte[] {1, 2, 3, 4},
+                        new byte[32]);
+        V4Signature.SigningInfo signingInfo = createSigningInfo(42, 0x0103);
+        V4Signature.SigningInfo secondSigningInfo = createSigningInfo(43, 0x0901);
+        EntryV1 entry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        Integer.MAX_VALUE,
+                        Arrays.asList(signingInfo, secondSigningInfo));
+        long fileSize = 123456789L;
+        byte[] entryPrefix = entry.encodePrefix();
+        assertEquals(ENTRY_V1_PREFIX_SIZE, entryPrefix.length);
+
+        byte[] legacySignedData = V4Signature.getSignedData(fileSize, hashingInfo, signingInfo);
+        byte[] v42SignedData =
+                V4Signature.getSignedDataV42(fileSize, hashingInfo, signingInfo, entryPrefix);
+
+        assertEquals(legacySignedData.length + ENTRY_V1_PREFIX_SIZE, v42SignedData.length);
+        // Leading bytes equal the unchanged legacy getSignedData() output.
+        assertArrayEquals(
+                legacySignedData, Arrays.copyOfRange(v42SignedData, 0, legacySignedData.length));
+        // Leading int32 still equals legacySignedData.length (v42SignedData.length - 20).
+        int leadingLength =
+                ByteBuffer.wrap(v42SignedData, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
+        assertEquals(legacySignedData.length, leadingLength);
+        assertEquals(v42SignedData.length - ENTRY_V1_PREFIX_SIZE, leadingLength);
+        // Trailing 20 bytes equal the entry's encoded prefix.
+        assertArrayEquals(
+                entryPrefix,
+                Arrays.copyOfRange(
+                        v42SignedData,
+                        v42SignedData.length - ENTRY_V1_PREFIX_SIZE,
+                        v42SignedData.length));
+
+        // Reject null, empty, and 16-byte (missing signer_count) prefixes.
+        for (byte[] badPrefix : new byte[][] {null, new byte[0], new byte[16], new byte[19]}) {
+            try {
+                V4Signature.getSignedDataV42(fileSize, hashingInfo, signingInfo, badPrefix);
+                fail("Expected IllegalArgumentException for invalid entryPrefix");
+            } catch (IllegalArgumentException expected) {
+            }
+        }
+
+        // Future entry versions may pass a longer (> 20-byte) prefix.
+        byte[] longerPrefix = new byte[24];
+        Arrays.fill(longerPrefix, (byte) 0x7E);
+        byte[] longerSignedData =
+                V4Signature.getSignedDataV42(fileSize, hashingInfo, signingInfo, longerPrefix);
+        assertEquals(legacySignedData.length + longerPrefix.length, longerSignedData.length);
+        assertArrayEquals(
+                legacySignedData,
+                Arrays.copyOfRange(longerSignedData, 0, legacySignedData.length));
+        assertArrayEquals(
+                longerPrefix,
+                Arrays.copyOfRange(
+                        longerSignedData, legacySignedData.length, longerSignedData.length));
+    }
+
+    @Test
+    public void testV4Signature_legacyParserHardeningAndEntryConstructorValidation()
+            throws Exception {
+        // 1. HashingInfo.fromByteArray truncated (< 5 bytes).
+        for (int len : new int[] {0, 1, 4}) {
+            try {
+                V4Signature.HashingInfo.fromByteArray(new byte[len]);
+                fail("Expected EOFException for truncated HashingInfo of length " + len);
+            } catch (EOFException expected) {
+            }
+        }
+
+        // 2. SigningInfo.fromByteBuffer truncated before signatureAlgorithmId.
+        // 4 empty byte arrays (4 * 4 = 16 bytes) + only 3 bytes for signatureAlgorithmId.
+        ByteBuffer truncatedSiBuf = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN);
+        try {
+            V4Signature.SigningInfo.fromByteBuffer(truncatedSiBuf);
+            fail("Expected EOFException for SigningInfo truncated before signatureAlgorithmId");
+        } catch (EOFException expected) {
+        }
+
+        // 2b. SigningInfo.fromByteBuffer on a default BIG_ENDIAN ByteBuffer parses accurately,
+        // advances position, and restores the caller's original ByteOrder.
+        V4Signature.SigningInfo originalSi = createSigningInfo(7, 0x0103);
+        byte[] encodedSi = originalSi.toByteArray();
+        ByteBuffer bigEndianSiBuf = ByteBuffer.wrap(encodedSi); // default BIG_ENDIAN
+        assertEquals(ByteOrder.BIG_ENDIAN, bigEndianSiBuf.order());
+        V4Signature.SigningInfo parsedFromBigEndian =
+                V4Signature.SigningInfo.fromByteBuffer(bigEndianSiBuf);
+        assertEquals(ByteOrder.BIG_ENDIAN, bigEndianSiBuf.order());
+        assertEquals(encodedSi.length, bigEndianSiBuf.position());
+        assertArrayEquals(encodedSi, parsedFromBigEndian.toByteArray());
+
+        // 2c. SigningInfos.fromByteArray with 1..3 trailing bytes after primary SigningInfo throws
+        // EOFException (via SigningInfoBlock.fromByteBuffer), not BufferUnderflowException.
+        for (int extraBytes : new int[] {1, 2, 3}) {
+            byte[] trailingSigningInfos = Arrays.copyOf(encodedSi, encodedSi.length + extraBytes);
+            try {
+                V4Signature.SigningInfos.fromByteArray(trailingSigningInfos);
+                fail("Expected EOFException for " + extraBytes + " trailing bytes in signingInfos");
+            } catch (EOFException expected) {
+            }
+        }
+
+        // 3. readBytes(ByteBuffer) with negative length or length > remaining.
+        ByteBuffer negLenBuf = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(-1);
+        negLenBuf.flip();
+        try {
+            V4Signature.readBytes(negLenBuf);
+            fail("Expected EOFException for negative length in readBytes(ByteBuffer)");
+        } catch (EOFException expected) {
+        }
+        ByteBuffer overLenBuf = ByteBuffer.allocate(6).order(ByteOrder.LITTLE_ENDIAN).putInt(10);
+        overLenBuf.position(0);
+        try {
+            V4Signature.readBytes(overLenBuf);
+            fail("Expected EOFException for length > remaining in readBytes(ByteBuffer)");
+        } catch (EOFException expected) {
+        }
+
+        // 4. readFrom(InputStream) and readBytes(InputStream) hardening:
+        // (a) Negative hashingInfo length throws IOException (not NegativeArraySizeException).
+        ByteBuffer negStreamBuf =
+                ByteBuffer.allocate(8)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(V4Signature.CURRENT_VERSION)
+                        .putInt(-1);
+        try {
+            V4Signature.readFrom(new ByteArrayInputStream(negStreamBuf.array()));
+            fail("Expected IOException for negative length in readFrom(InputStream)");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("Negative byte array length"));
+        }
+
+        // (b) 12-byte stream declaring hashingInfo length 0x40000000 throws IOException without a
+        // large allocation; 8097-byte header rejected; 8096-byte header accepted.
+        ByteBuffer hugeStreamBuf =
+                ByteBuffer.allocate(12)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(V4Signature.CURRENT_VERSION)
+                        .putInt(0x40000000)
+                        .putInt(0);
+        try {
+            V4Signature.readFrom(new ByteArrayInputStream(hugeStreamBuf.array()));
+            fail("Expected IOException for 0x40000000 hashingInfo length in readFrom(InputStream)");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("exceeds maximum"));
+        }
+
+        ByteArrayOutputStream overCapStreamOut = new ByteArrayOutputStream();
+        new V4Signature(V4Signature.CURRENT_VERSION, new byte[4096], new byte[4001])
+                .writeTo(overCapStreamOut);
+        try {
+            V4Signature.readFrom(new ByteArrayInputStream(overCapStreamOut.toByteArray()));
+            fail("Expected IOException for 8097-byte combined header in readFrom(InputStream)");
+        } catch (IOException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("exceeds maximum"));
+        }
+
+        ByteArrayOutputStream exactCapStreamOut = new ByteArrayOutputStream();
+        new V4Signature(V4Signature.CURRENT_VERSION, new byte[4096], new byte[4000])
+                .writeTo(exactCapStreamOut);
+        V4Signature exactCapParsed =
+                V4Signature.readFrom(new ByteArrayInputStream(exactCapStreamOut.toByteArray()));
+        assertEquals(4096, exactCapParsed.hashingInfo.length);
+        assertEquals(4000, exactCapParsed.signingInfos.length);
+
+        // (c) Missing or mid-body-truncated header fields throw EOFException.
+        ByteBuffer versionOnlyStreamBuf =
+                ByteBuffer.allocate(4)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(V4Signature.CURRENT_VERSION);
+        try {
+            V4Signature.readFrom(new ByteArrayInputStream(versionOnlyStreamBuf.array()));
+            fail("Expected EOFException when hashingInfo is missing in readFrom(InputStream)");
+        } catch (EOFException expected) {
+        }
+
+        ByteBuffer truncatedHeaderBodyBuf =
+                ByteBuffer.allocate(10)
+                        .order(ByteOrder.LITTLE_ENDIAN)
+                        .putInt(V4Signature.CURRENT_VERSION)
+                        .putInt(20)
+                        .putShort((short) 0x0102);
+        try {
+            V4Signature.readFrom(new ByteArrayInputStream(truncatedHeaderBodyBuf.array()));
+            fail("Expected EOFException for truncated hashingInfo body in readFrom(InputStream)");
+        } catch (EOFException expected) {
+        }
+
+        // (d) readBytes(InputStream): clean EOF at length prefix returns null (absent verity_tree),
+        // while a positive length followed by a truncated body throws EOFException without OOM.
+        assertEquals(null, V4Signature.readBytes(new ByteArrayInputStream(new byte[0])));
+
+        ByteBuffer truncatedTreeStreamBuf =
+                ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN).putInt(0x40000000).putInt(1);
+        try {
+            V4Signature.readBytes(new ByteArrayInputStream(truncatedTreeStreamBuf.array()));
+            fail("Expected EOFException for truncated large verity_tree in readBytes(InputStream)");
+        } catch (EOFException expected) {
+        }
+
+        byte[] largeTreePayload = new byte[100 * 1024];
+        Arrays.fill(largeTreePayload, (byte) 0x3C);
+        ByteArrayOutputStream largeTreeOut = new ByteArrayOutputStream();
+        V4Signature.writeBytes(largeTreeOut, largeTreePayload);
+        assertArrayEquals(
+                largeTreePayload,
+                V4Signature.readBytes(new ByteArrayInputStream(largeTreeOut.toByteArray())));
+
+        // 5. EntryV1 constructor invariants.
+        try {
+            new EntryV1(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, null);
+            fail("Expected IllegalArgumentException when signingInfos is null for EntryV1");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("signingInfos must not be null"));
+        }
+
+        try {
+            new EntryV1(
+                    APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                    37,
+                    Integer.MAX_VALUE,
+                    Collections.emptyList());
+            fail("Expected IllegalArgumentException when signingInfos is empty for EntryV1");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("at least one signer"));
+        }
+
+        try {
+            new EntryV1(
+                    APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                    39,
+                    38,
+                    Collections.singletonList(originalSi));
+            fail("Expected IllegalArgumentException when minSdkVersion > maxSdkVersion");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("minSdkVersion"));
+        }
+
+        try {
+            new EntryV1(
+                    APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                    37,
+                    Integer.MAX_VALUE,
+                    Collections.singletonList(null));
+            fail("Expected IllegalArgumentException when signingInfos contains null for EntryV1");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                    expected.getMessage(),
+                    expected.getMessage().contains("signingInfos must not contain null"));
+        }
+    }
+}

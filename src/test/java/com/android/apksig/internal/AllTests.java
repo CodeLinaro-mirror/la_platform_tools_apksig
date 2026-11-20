@@ -21,6 +21,7 @@ import org.junit.runners.Suite;
 
 @RunWith(Suite.class)
 @Suite.SuiteClasses({
+    com.android.apksig.internal.apk.v4.V4ExtensionRegionTest.class,
     com.android.apksig.internal.asn1.AllTests.class,
     com.android.apksig.internal.util.AllTests.class,
 })
