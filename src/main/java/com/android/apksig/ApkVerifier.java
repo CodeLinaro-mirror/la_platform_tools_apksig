@@ -593,6 +593,10 @@ public class ApkVerifier {
         // The apkDigest field in the v4 signature should match the selected v2/v3.
         if (result.isVerifiedUsingV4Scheme()) {
             List<Result.V4SchemeSignerInfo> v4Signers = result.getV4SchemeSigners();
+            if (v4Signers.isEmpty()) {
+                result.addError(Issue.V4_SIG_NO_SIGNATURES);
+                return result;
+            }
 
             List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> digestsFromV4 =
                     v4Signers.get(0).getContentDigests();
@@ -1675,6 +1679,12 @@ public class ApkVerifier {
                     mVerifiedUsingV4Scheme = source.verified;
                     for (ApkSigningBlockUtils.Result.SignerInfo signer : source.signers) {
                         mV4SchemeSigners.add(new V4SchemeSignerInfo(signer));
+                    }
+                    for (ApkSigningBlockUtils.Result.V42EntryInfo entry : source.v42Entries) {
+                        for (ApkSigningBlockUtils.Result.SignerInfo signer : entry.signers) {
+                            mErrors.addAll(signer.getErrors());
+                            mWarnings.addAll(signer.getWarnings());
+                        }
                     }
                     break;
                 case VERSION_SOURCE_STAMP:
@@ -3718,6 +3728,66 @@ public class ApkVerifier {
          * V4.1 signature requires two signers to match the v3 and the v3.1.
          */
         V41_SIG_NEEDS_TWO_SIGNERS("V4.1 signature requires two signers"),
+
+        /**
+         * A post-quantum signature algorithm was used in a legacy V4.0 default signer slot or V4.1
+         * {@code SigningInfoBlock}, where only classical algorithms are allowed.
+         *
+         * <ul>
+         *   <li>Parameter 1: signature algorithm ({@link SignatureAlgorithm})
+         * </ul>
+         */
+        V4_SIG_PQC_IN_LEGACY_SLOT(
+                "PQC signature algorithm %1$s is not allowed in legacy V4.0/V4.1 signing info"),
+
+        /**
+         * The legacy V4 default signer is an all-empty placeholder, but no verified V4.1 or V4.2
+         * signer was found.
+         */
+        V4_SIG_PLACEHOLDER_REQUIRES_SIGNER(
+                "V4 placeholder default signer requires at least one verified V4.1 or V4.2 signer"),
+
+        /**
+         * A V4.1 {@code SigningInfoBlock} in the legacy header specifies a block ID other than the
+         * V3.1 block ID ({@code 0x1b93ad61}).
+         *
+         * <ul>
+         *   <li>Parameter 1: block ID ({@code Integer})
+         * </ul>
+         */
+        V41_SIG_UNKNOWN_BLOCK_ID("V4.1 SigningInfoBlock has unexpected block ID: %1$#x"),
+
+        /**
+         * The V4.2 extension region trailer magic was present, but the region failed a framing
+         * check and is ignored as absent.
+         *
+         * <ul>
+         *   <li>Parameter 1: framing failure reason ({@code Object})
+         * </ul>
+         */
+        V42_SIG_MALFORMED_EXTENSION_REGION(
+                "V4.2 signature extension region is malformed (%1$s); ignoring extension region"),
+
+        /**
+         * A V4.2 extension region entry uses an unsupported {@code entry_version} and is skipped.
+         *
+         * <ul>
+         *   <li>Parameter 1: block ID ({@code Integer})
+         *   <li>Parameter 2: entry version ({@code Integer})
+         * </ul>
+         */
+        V42_SIG_UNSUPPORTED_ENTRY_VERSION(
+                "V4.2 extension entry for block ID %1$#x uses unsupported entry_version %2$d;"
+                        + " skipping entry (a newer apksig may be required to verify it)"),
+
+        /**
+         * A V4.2 extension region entry with a supported {@code entry_version} could not be parsed.
+         *
+         * <ul>
+         *   <li>Parameter 1: error details ({@code String})
+         * </ul>
+         */
+        V42_SIG_MALFORMED_ENTRY("V4.2 signature extension entry could not be parsed: %1$s"),
 
         /**
          * The signer used to sign APK Signature Scheme V2/V3 signature does not match the signer
