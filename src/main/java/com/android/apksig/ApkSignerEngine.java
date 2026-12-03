@@ -27,6 +27,7 @@ import java.io.IOException;
 import java.security.InvalidKeyException;
 import java.security.NoSuchAlgorithmException;
 import java.security.SignatureException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -335,6 +336,13 @@ public interface ApkSignerEngine extends Closeable {
     /** Generates the digest of the certificate used to sign the source stamp. */
     default byte[] generateSourceStampCertificateDigest() throws SignatureException {
         return new byte[0];
+    }
+
+    /**
+     * Returns non-fatal warnings emitted during signing.
+     */
+    default List<String> getWarnings() {
+        return Collections.emptyList();
     }
 
     /**

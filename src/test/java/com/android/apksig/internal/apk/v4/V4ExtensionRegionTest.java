@@ -1781,6 +1781,45 @@ public class V4ExtensionRegionTest {
             assertEquals(AbsentReason.NO_TRAILER, noRegionParse.absentReason);
         }
 
+        // When sig carries its own extensionRegion: 2-arg writeTreeElided(sig, out) writes
+        // sig.extensionRegion, whereas 3-arg writeTreeElided(sig, null/empty, out) explicitly
+        // omits the extension region with no fallback.
+        V4Signature sigWithRegion =
+                new V4Signature(sig.version, sig.hashingInfo, sig.signingInfos, extensionRegion);
+
+        ByteArrayOutputStream twoArgWithRegionOut = new ByteArrayOutputStream();
+        V4SchemeSigner.writeTreeElided(sigWithRegion, twoArgWithRegionOut);
+        assertArrayEquals(expectedTreeElided.toByteArray(), twoArgWithRegionOut.toByteArray());
+        DataSource twoArgDs =
+                DataSources.asDataSource(ByteBuffer.wrap(twoArgWithRegionOut.toByteArray()));
+        Pair<V4Signature, Long> twoArgRead = V4Signature.readFrom(twoArgDs);
+        assertEquals(headerLen + 4L, twoArgRead.getSecond().longValue());
+        ParseResult twoArgParse = V4ExtensionRegion.parse(twoArgDs, twoArgRead.getSecond());
+        assertTrue(twoArgParse.isPresent());
+        assertEquals(1, twoArgParse.entries.size());
+        assertTrue(twoArgParse.entries.get(0) instanceof EntryV1);
+        assertEquals(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, twoArgParse.entries.get(0).blockId);
+
+        ByteArrayOutputStream twoArgNoRegionOut = new ByteArrayOutputStream();
+        V4SchemeSigner.writeTreeElided(sig, twoArgNoRegionOut);
+        assertArrayEquals(expectedNoRegionBytes, twoArgNoRegionOut.toByteArray());
+
+        for (byte[] explicitOmit : new byte[][] {null, new byte[0]}) {
+            ByteArrayOutputStream omittedOut = new ByteArrayOutputStream();
+            V4SchemeSigner.writeTreeElided(sigWithRegion, explicitOmit, omittedOut);
+            byte[] omittedBytes = omittedOut.toByteArray();
+            assertEquals(headerLen + 4, omittedBytes.length);
+            assertArrayEquals(expectedNoRegionBytes, omittedBytes);
+            DataSource omittedDs = DataSources.asDataSource(ByteBuffer.wrap(omittedBytes));
+            Pair<V4Signature, Long> omittedRead = V4Signature.readFrom(omittedDs);
+            assertEquals(headerLen + 4L, omittedRead.getSecond().longValue());
+            assertEquals(omittedDs.size(), omittedRead.getSecond().longValue());
+            ParseResult omittedParse = V4ExtensionRegion.parse(omittedDs, omittedRead.getSecond());
+            assertTrue(omittedParse.isAbsent());
+            assertFalse(omittedParse.isMalformed());
+            assertEquals(AbsentReason.NO_TRAILER, omittedParse.absentReason);
+        }
+
         // Also verify tree-elided output with the 81-byte placeholder default signer header.
         V4Signature.HashingInfo hashingInfo =
                 new V4Signature.HashingInfo(

@@ -50,6 +50,7 @@ import java.security.PublicKey;
 import java.security.SignatureException;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -80,20 +81,103 @@ public abstract class V4SchemeSigner {
     private V4SchemeSigner() {
     }
 
+    /**
+     * Configuration for a single post-tree V4.2 extension entry.
+     */
+    public static final class ExtensionEntryConfig {
+        public final int blockId;
+        public final int minSdkVersion;
+        public final int maxSdkVersion;
+        public final List<ApkSigningBlockUtils.SignerConfig> signers;
+
+        public ExtensionEntryConfig(
+                int blockId,
+                int minSdkVersion,
+                int maxSdkVersion,
+                List<ApkSigningBlockUtils.SignerConfig> signers) {
+            this.blockId = blockId;
+            this.minSdkVersion = minSdkVersion;
+            this.maxSdkVersion = maxSdkVersion;
+            this.signers =
+                    signers != null
+                            ? Collections.unmodifiableList(new ArrayList<>(signers))
+                            : Collections.emptyList();
+        }
+    }
+
     public static class SignerConfig {
         final public ApkSigningBlockUtils.SignerConfig v4Config;
         final public ApkSigningBlockUtils.SignerConfig v41Config;
+        final public List<ExtensionEntryConfig> extensionEntries;
 
         public SignerConfig(List<ApkSigningBlockUtils.SignerConfig> v4Configs,
                 List<ApkSigningBlockUtils.SignerConfig> v41Configs) throws InvalidKeyException {
-            if (v4Configs == null || v4Configs.size() != 1) {
+            this(v4Configs, v41Configs, Collections.emptyList());
+        }
+
+        public SignerConfig(
+                List<ApkSigningBlockUtils.SignerConfig> v4Configs,
+                List<ApkSigningBlockUtils.SignerConfig> v41Configs,
+                List<ExtensionEntryConfig> extensionEntries)
+                throws InvalidKeyException {
+            List<ExtensionEntryConfig> extList =
+                    extensionEntries != null
+                            ? Collections.unmodifiableList(new ArrayList<>(extensionEntries))
+                            : Collections.emptyList();
+            if (v4Configs == null || v4Configs.isEmpty()) {
+                if (extList.isEmpty()) {
+                    throw new InvalidKeyException(
+                            "Only accepting one signer config for V4 Signature.");
+                }
+                this.v4Config = null;
+            } else if (v4Configs.size() != 1) {
                 throw new InvalidKeyException("Only accepting one signer config for V4 Signature.");
+            } else {
+                this.v4Config = v4Configs.get(0);
             }
-            if (v41Configs != null && v41Configs.size() != 1) {
-                throw new InvalidKeyException("Only accepting one signer config for V4.1 Signature.");
+            if (v41Configs != null && !v41Configs.isEmpty()) {
+                if (this.v4Config == null) {
+                    throw new InvalidKeyException(
+                            "Placeholder default V4 signer cannot be combined with V4.1 signing"
+                                    + " info blocks.");
+                }
+                if (v41Configs.size() != 1) {
+                    throw new InvalidKeyException(
+                            "Only accepting one signer config for V4.1 Signature.");
+                }
+                this.v41Config = v41Configs.get(0);
+            } else {
+                this.v41Config = null;
             }
-            this.v4Config = v4Configs.get(0);
-            this.v41Config = v41Configs != null ? v41Configs.get(0) : null;
+            for (int i = 0; i < extList.size(); i++) {
+                ExtensionEntryConfig a = extList.get(i);
+                if (a.minSdkVersion > a.maxSdkVersion) {
+                    throw new InvalidKeyException(
+                            "Invalid SDK range ["
+                                    + a.minSdkVersion
+                                    + ", "
+                                    + a.maxSdkVersion
+                                    + "] for extension entry blockId 0x"
+                                    + Integer.toHexString(a.blockId));
+                }
+                if (a.signers.isEmpty()) {
+                    throw new InvalidKeyException(
+                            "Extension entry for blockId 0x"
+                                    + Integer.toHexString(a.blockId)
+                                    + " must contain at least one signer.");
+                }
+                for (int j = i + 1; j < extList.size(); j++) {
+                    ExtensionEntryConfig b = extList.get(j);
+                    if (a.blockId == b.blockId
+                            && a.minSdkVersion <= b.maxSdkVersion
+                            && b.minSdkVersion <= a.maxSdkVersion) {
+                        throw new InvalidKeyException(
+                                "Overlapping SDK ranges for extension entry blockId 0x"
+                                        + Integer.toHexString(a.blockId));
+                    }
+                }
+            }
+            this.extensionEntries = extList;
         }
     }
 
@@ -131,8 +215,12 @@ public abstract class V4SchemeSigner {
       Pair<V4Signature, byte[]> pair =
           generateV4Signature(executor, apkContent, signerConfig, precomputedLeafHashes);
       try (final OutputStream output = new FileOutputStream(outputFile)) {
-        pair.getFirst().writeTo(output);
+        V4Signature sig = pair.getFirst();
+        sig.writeTo(output);
         V4Signature.writeBytes(output, pair.getSecond());
+        if (sig.extensionRegion != null && sig.extensionRegion.length > 0) {
+          output.write(sig.extensionRegion);
+        }
       } catch (IOException e) {
         outputFile.delete();
         throw e;
@@ -141,22 +229,48 @@ public abstract class V4SchemeSigner {
 
     /**
      * Writes a tree-elided {@code .idsig} stream ({@code version || hashing_info || signing_infos
-     * || uint32(0) || extension_region}) to {@code out}.
+     * || uint32(0) || extension_region}) to {@code out}, using {@code sig.extensionRegion} if
+     * present.
      *
-     * <p>This method always writes the 4-byte {@code verity_tree} length {@code uint32(0)}, even
-     * when {@code extensionRegion} is {@code null} or empty (in which case no extension region
-     * bytes are appended). This produces the tree-elided {@code .idsig} form defined by APK
-     * Signature Scheme v4.2, not the legacy header-only {@code .idsig} used by pre-V4.2 FSI
-     * deliveries; callers that need a legacy header-only file must use
+     * <p>The 4-byte {@code verity_tree} length {@code uint32(0)} is always written even when
+     * {@code sig.extensionRegion} is {@code null} or empty (in which case no extension region bytes
+     * are appended). This produces the tree-elided {@code .idsig} form defined by APK Signature
+     * Scheme v4.2, not the legacy header-only {@code .idsig} used by pre-V4.2 FSI deliveries;
+     * callers that need a legacy header-only file must use
      * {@link V4Signature#writeTo(OutputStream)} instead.
      *
      * <p>Note that pre-V4.2 {@code apksig} releases treat {@code uint32(0)} as a 0-byte tree and
      * fail tree verification ({@code V4_SIG_APK_TREE_DID_NOT_VERIFY}), whereas the Android
      * platform reads only the legacy header and is unaffected.
      *
+     * @param sig the V4 signature header (and optional {@code extensionRegion}) to write
+     * @param out destination stream
+     * @throws IOException if an I/O error occurs while writing to {@code out}
+     */
+    public static void writeTreeElided(V4Signature sig, OutputStream out) throws IOException {
+        writeTreeElided(sig, sig.extensionRegion, out);
+    }
+
+    /**
+     * Writes a tree-elided {@code .idsig} stream ({@code version || hashing_info || signing_infos
+     * || uint32(0) || extension_region}) to {@code out} using the explicitly supplied
+     * {@code extensionRegion}.
+     *
+     * <p>This method always writes the 4-byte {@code verity_tree} length {@code uint32(0)}, even
+     * when {@code extensionRegion} is {@code null} or empty (in which case no extension region
+     * bytes are appended, regardless of {@code sig.extensionRegion}; use
+     * {@link #writeTreeElided(V4Signature, OutputStream)} to serialize {@code sig.extensionRegion}
+     * directly). This produces the tree-elided {@code .idsig} form defined by APK Signature Scheme
+     * v4.2, not the legacy header-only {@code .idsig} used by pre-V4.2 FSI deliveries; callers that
+     * need a legacy header-only file must use {@link V4Signature#writeTo(OutputStream)} instead.
+     *
+     * <p>Note that pre-V4.2 {@code apksig} releases treat {@code uint32(0)} as a 0-byte tree and
+     * fail tree verification ({@code V4_SIG_APK_TREE_DID_NOT_VERIFY}), whereas the Android
+     * platform reads only the legacy header and is unaffected.
+     *
      * @param sig the V4 signature header to write
-     * @param extensionRegion optional serialized V4.2 extension region bytes, or {@code null} or
-     *     empty to omit the extension region
+     * @param extensionRegion explicit serialized V4.2 extension region bytes to write, or
+     *     {@code null}/empty to omit the extension region
      * @param out destination stream
      * @throws IOException if an I/O error occurs while writing to {@code out}
      */
@@ -189,8 +303,26 @@ public abstract class V4SchemeSigner {
         final long fileSize = apkContent.size();
 
         // Obtaining the strongest supported digest for each of the v2/v3/v3.1 blocks
-        // (CHUNKED_SHA256 or CHUNKED_SHA512).
-        final Map<Integer, byte[]> apkDigests = getApkDigests(apkContent);
+        // (CHUNKED_SHA256 or CHUNKED_SHA512) when legacy/V4.1 signers are configured.
+        final Map<Integer, byte[]> apkDigests =
+                (signerConfig.v4Config != null || signerConfig.v41Config != null)
+                        ? getApkDigests(apkContent)
+                        : Collections.emptyMap();
+
+        HybridDigests hybridDigests = null;
+        for (ExtensionEntryConfig entryConfig : signerConfig.extensionEntries) {
+            if (entryConfig.blockId == APK_SIGNATURE_SCHEME_V32_BLOCK_ID) {
+                try {
+                    ApkUtils.ZipSections zipSections = ApkUtils.findZipSections(apkContent);
+                    hybridDigests = getV32SignerDigests(apkContent, zipSections);
+                } catch (ZipFormatException e) {
+                    throw new IOException("Malformed APK: not a ZIP archive", e);
+                } catch (SignatureException e) {
+                    throw new InvalidKeyException("Failed to extract V3.2 signer digests", e);
+                }
+                break;
+            }
+        }
 
         // Obtaining the merkle tree and the root hash in verity format.
         ApkSigningBlockUtils.VerityTreeAndDigest verityContentDigestInfo =
@@ -211,8 +343,14 @@ public abstract class V4SchemeSigner {
         // Generating SigningInfo and combining everything into V4Signature.
         final V4Signature signature;
         try {
-            signature = generateSignature(signerConfig, hashingInfo, apkDigests, additionalData,
-                    fileSize);
+            signature =
+                    generateSignature(
+                            signerConfig,
+                            hashingInfo,
+                            apkDigests,
+                            hybridDigests,
+                            additionalData,
+                            fileSize);
         } catch (InvalidKeyException | SignatureException | CertificateEncodingException e) {
             throw new InvalidKeyException("Signer failed", e);
         }
@@ -257,25 +395,81 @@ public abstract class V4SchemeSigner {
                 signature);
     }
 
+    private static V4Signature.SigningInfo generateExtensionSigningInfo(
+            ApkSigningBlockUtils.SignerConfig signerConfig,
+            V4Signature.HashingInfo hashingInfo,
+            byte[] apkDigest,
+            byte[] entryPrefix,
+            long fileSize)
+            throws NoSuchAlgorithmException, InvalidKeyException, SignatureException,
+                    CertificateEncodingException {
+        if (signerConfig.certificates.isEmpty()) {
+            throw new SignatureException("No certificates configured for signer");
+        }
+
+        final PublicKey publicKey = signerConfig.certificates.get(0).getPublicKey();
+        final List<byte[]> encodedCertificates = encodeCertificates(signerConfig.certificates);
+        final byte[] encodedCertificate = encodedCertificates.get(0);
+        final byte[] emptyAdditionalData = new byte[0];
+
+        final V4Signature.SigningInfo signingInfoNoSignature =
+                new V4Signature.SigningInfo(
+                        apkDigest,
+                        encodedCertificate,
+                        emptyAdditionalData,
+                        publicKey.getEncoded(),
+                        -1,
+                        null);
+
+        final byte[] data =
+                V4Signature.getSignedDataV42(
+                        fileSize, hashingInfo, signingInfoNoSignature, entryPrefix);
+
+        final List<Pair<Integer, byte[]>> signatures =
+                ApkSigningBlockUtils.generateSignaturesOverData(signerConfig, data);
+        if (signatures.size() != 1) {
+            throw new SignatureException("Should only be one signature generated");
+        }
+
+        final int signatureAlgorithmId = signatures.get(0).getFirst();
+        final byte[] signature = signatures.get(0).getSecond();
+
+        return new V4Signature.SigningInfo(
+                apkDigest,
+                encodedCertificate,
+                emptyAdditionalData,
+                publicKey.getEncoded(),
+                signatureAlgorithmId,
+                signature);
+    }
+
     private static V4Signature generateSignature(
             SignerConfig signerConfig,
             V4Signature.HashingInfo hashingInfo,
-            Map<Integer, byte[]> apkDigests, byte[] additionalData, long fileSize)
+            Map<Integer, byte[]> apkDigests,
+            HybridDigests hybridDigests,
+            byte[] additionalData,
+            long fileSize)
             throws NoSuchAlgorithmException, InvalidKeyException, SignatureException,
             CertificateEncodingException {
-        byte[] apkDigest = apkDigests.containsKey(VERSION_APK_SIGNATURE_SCHEME_V3)
-                ? apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V3)
+        final V4Signature.SigningInfo signingInfo;
+        if (signerConfig.v4Config != null) {
+            byte[] apkDigest = apkDigests.containsKey(VERSION_APK_SIGNATURE_SCHEME_V3)
+                    ? apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V3)
                     : apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V2);
-        final V4Signature.SigningInfo signingInfo = generateSigningInfo(signerConfig.v4Config,
-                hashingInfo, apkDigest, additionalData, fileSize);
+            signingInfo = generateSigningInfo(signerConfig.v4Config,
+                    hashingInfo, apkDigest, additionalData, fileSize);
+        } else {
+            signingInfo = V4Signature.SigningInfo.placeholder();
+        }
 
         final V4Signature.SigningInfos signingInfos;
         if (signerConfig.v41Config != null) {
             if (!apkDigests.containsKey(VERSION_APK_SIGNATURE_SCHEME_V31)) {
-                throw new IllegalStateException(
+                throw new SignatureException(
                         "V4.1 cannot be signed without a V3.1 content digest");
             }
-            apkDigest = apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V31);
+            byte[] apkDigest = apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V31);
             final V4Signature.SigningInfoBlock extSigningBlock = new V4Signature.SigningInfoBlock(
                     APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                     generateSigningInfo(signerConfig.v41Config, hashingInfo, apkDigest,
@@ -285,8 +479,64 @@ public abstract class V4SchemeSigner {
             signingInfos = new V4Signature.SigningInfos(signingInfo);
         }
 
-        return new V4Signature(V4Signature.CURRENT_VERSION, hashingInfo.toByteArray(),
-                signingInfos.toByteArray());
+        byte[] extensionRegionBytes = null;
+        if (!signerConfig.extensionEntries.isEmpty()) {
+            List<V4ExtensionRegion.EntryV1> entries =
+                    new ArrayList<>(signerConfig.extensionEntries.size());
+            for (ExtensionEntryConfig entryConfig : signerConfig.extensionEntries) {
+                byte[] entryPrefix =
+                        V4ExtensionRegion.buildV1PrefixBytes(
+                                entryConfig.blockId,
+                                entryConfig.minSdkVersion,
+                                entryConfig.maxSdkVersion,
+                                entryConfig.signers.size());
+                List<V4Signature.SigningInfo> entrySigningInfos =
+                        new ArrayList<>(entryConfig.signers.size());
+                for (ApkSigningBlockUtils.SignerConfig sc : entryConfig.signers) {
+                    if (sc.certificates.isEmpty()) {
+                        throw new SignatureException("No certificates configured for signer");
+                    }
+                    byte[] signerApkDigest;
+                    if (entryConfig.blockId == APK_SIGNATURE_SCHEME_V32_BLOCK_ID) {
+                        if (hybridDigests == null) {
+                            throw new SignatureException(
+                                    "V4.2 V3.2 extension entry requires V3.2 signer digests");
+                        }
+                        signerApkDigest =
+                                hybridDigests.getDigestForCertificate(sc.certificates.get(0));
+                        if (signerApkDigest == null) {
+                            throw new InvalidKeyException(
+                                    "V4.2 V3.2 extension entry signer certificate does not match"
+                                            + " any V3.2 signer in the APK");
+                        }
+                    } else {
+                        throw new InvalidKeyException(
+                                "Unsupported extension entry blockId: 0x"
+                                        + Integer.toHexString(entryConfig.blockId));
+                    }
+                    entrySigningInfos.add(
+                            generateExtensionSigningInfo(
+                                    sc, hashingInfo, signerApkDigest, entryPrefix, fileSize));
+                }
+                entries.add(
+                        new V4ExtensionRegion.EntryV1(
+                                entryConfig.blockId,
+                                entryConfig.minSdkVersion,
+                                entryConfig.maxSdkVersion,
+                                entrySigningInfos));
+            }
+            try {
+                extensionRegionBytes = V4ExtensionRegion.serialize(entries);
+            } catch (IllegalArgumentException e) {
+                throw new InvalidKeyException("Failed to serialize V4.2 extension region", e);
+            }
+        }
+
+        return new V4Signature(
+                V4Signature.CURRENT_VERSION,
+                hashingInfo.toByteArray(),
+                signingInfos.toByteArray(),
+                extensionRegionBytes);
     }
 
     /**

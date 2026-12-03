@@ -241,11 +241,19 @@ public class V4Signature {
     // Can contain either SigningInfo or SigningInfo + one or multiple SigningInfoBlock.
     // Passed as-is to the kernel. Can be retrieved later.
     public final byte[] signingInfos;
+    // Optional post-tree V4.2 extension region bytes (null when absent).
+    public final byte[] extensionRegion;
 
     public V4Signature(int version, byte[] hashingInfo, byte[] signingInfos) {
+        this(version, hashingInfo, signingInfos, null);
+    }
+
+    public V4Signature(
+            int version, byte[] hashingInfo, byte[] signingInfos, byte[] extensionRegion) {
         this.version = version;
         this.hashingInfo = hashingInfo;
         this.signingInfos = signingInfos;
+        this.extensionRegion = extensionRegion;
     }
 
     public static V4Signature readFrom(InputStream stream) throws IOException {

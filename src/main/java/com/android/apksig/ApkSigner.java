@@ -125,6 +125,8 @@ public class ApkSigner {
 
     private final SigningCertificateLineage mSigningCertificateLineage;
 
+    private List<String> mWarnings = Collections.emptyList();
+
     private ApkSigner(
             List<SignerConfig> signerConfigs,
             SignerConfig sourceStampSignerConfig,
@@ -254,6 +256,7 @@ public class ApkSigner {
     private void sign(DataSource inputApk, DataSink outputApkOut, DataSource outputApkIn)
             throws IOException, ApkFormatException, NoSuchAlgorithmException, InvalidKeyException,
                     SignatureException {
+        mWarnings = Collections.emptyList();
         // Step 1. Find input APK's main ZIP sections
         ApkUtils.ZipSections inputZipSections;
         try {
@@ -692,6 +695,14 @@ public class ApkSigner {
         if (mV4SigningEnabled) {
             signerEngine.signV4(outputApkIn, mOutputV4File, !mV4ErrorReportingEnabled);
         }
+        mWarnings = Collections.unmodifiableList(new ArrayList<>(signerEngine.getWarnings()));
+    }
+
+    /**
+     * Returns non-fatal warnings emitted during the most recent {@link #sign()} invocation.
+     */
+    public List<String> getWarnings() {
+        return mWarnings;
     }
 
     private static void requestOutputEntryInspection(

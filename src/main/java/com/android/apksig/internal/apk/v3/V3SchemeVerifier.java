@@ -682,30 +682,34 @@ public class V3SchemeVerifier {
                         schemeVersion);
                 return;
             }
-            int attrHybridMinSdkVersion = optionalAttrHybridMinSdkVersion.getAsInt();
-            if (!mOptionalHybridMinSdkVersion.isPresent()) {
-                result.addError(Issue.V32_BLOCK_MISSING, schemeVersion, attrHybridMinSdkVersion);
-                return;
-            }
-            int hybridMinSdkVersion = mOptionalHybridMinSdkVersion.getAsInt();
-            if (attrHybridMinSdkVersion != hybridMinSdkVersion) {
-                result.addError(
-                        Issue.V32_HYBRID_MIN_SDK_MISMATCH,
-                        schemeVersion,
-                        attrHybridMinSdkVersion,
-                        hybridMinSdkVersion);
-                return;
-            }
-            if (optionalAttrHybridMaxSdkVersion.isPresent()) {
-                int attrHybridMaxSdkVersion = optionalAttrHybridMaxSdkVersion.getAsInt();
-                int hybridMaxSdkVersion = mOptionalHybridMaxSdkVersion.orElse(Integer.MAX_VALUE);
-                if (attrHybridMaxSdkVersion != hybridMaxSdkVersion) {
+            if (mFullVerification) {
+                int attrHybridMinSdkVersion = optionalAttrHybridMinSdkVersion.getAsInt();
+                if (!mOptionalHybridMinSdkVersion.isPresent()) {
                     result.addError(
-                            Issue.V32_HYBRID_MAX_SDK_MISMATCH,
-                            schemeVersion,
-                            attrHybridMaxSdkVersion,
-                            hybridMaxSdkVersion);
+                            Issue.V32_BLOCK_MISSING, schemeVersion, attrHybridMinSdkVersion);
                     return;
+                }
+                int hybridMinSdkVersion = mOptionalHybridMinSdkVersion.getAsInt();
+                if (attrHybridMinSdkVersion != hybridMinSdkVersion) {
+                    result.addError(
+                            Issue.V32_HYBRID_MIN_SDK_MISMATCH,
+                            schemeVersion,
+                            attrHybridMinSdkVersion,
+                            hybridMinSdkVersion);
+                    return;
+                }
+                if (optionalAttrHybridMaxSdkVersion.isPresent()) {
+                    int attrHybridMaxSdkVersion = optionalAttrHybridMaxSdkVersion.getAsInt();
+                    int hybridMaxSdkVersion =
+                            mOptionalHybridMaxSdkVersion.orElse(Integer.MAX_VALUE);
+                    if (attrHybridMaxSdkVersion != hybridMaxSdkVersion) {
+                        result.addError(
+                                Issue.V32_HYBRID_MAX_SDK_MISMATCH,
+                                schemeVersion,
+                                attrHybridMaxSdkVersion,
+                                hybridMaxSdkVersion);
+                        return;
+                    }
                 }
             }
         }
