@@ -30,6 +30,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /**
@@ -296,6 +297,36 @@ public class ApkSigTestUtils {
             if (pqcSigner != null) {
                 String signerName = "APK Signature Scheme v3.2 PQC signer: ";
                 for (ApkVerifier.IssueWithParams issue : pqcSigner.getErrors()) {
+                    appendIssueToMessageForSigner(issue, msg, signerName);
+                }
+            }
+        }
+        for (ApkVerifier.Result.V4SchemeSignerInfo signer : result.getV4SchemeSigners()) {
+            String signerName =
+                    signer.getBlockId() != 0
+                            ? String.format(
+                                    Locale.US,
+                                    "APK Signature Scheme v4 blockId=0x%08x signer #%d: ",
+                                    signer.getBlockId(),
+                                    signer.getIndex() + 1)
+                            : "APK Signature Scheme v4 signer #" + (signer.getIndex() + 1) + ": ";
+            for (ApkVerifier.IssueWithParams issue : signer.getErrors()) {
+                appendIssueToMessageForSigner(issue, msg, signerName);
+            }
+        }
+        for (ApkVerifier.Result.V42EntryInfo entry : result.getV42Entries()) {
+            String entryDesc =
+                    String.format(
+                            Locale.US,
+                            "APK Signature Scheme v4.2 entry (blockId=0x%08x, version=%d,"
+                                    + " minSdkVersion=%d, maxSdkVersion=%d)",
+                            entry.getBlockId(),
+                            entry.getEntryVersion(),
+                            entry.getMinSdkVersion(),
+                            entry.getMaxSdkVersion());
+            for (ApkVerifier.Result.V4SchemeSignerInfo signer : entry.getSigners()) {
+                String signerName = entryDesc + " signer #" + (signer.getIndex() + 1) + ": ";
+                for (ApkVerifier.IssueWithParams issue : signer.getErrors()) {
                     appendIssueToMessageForSigner(issue, msg, signerName);
                 }
             }

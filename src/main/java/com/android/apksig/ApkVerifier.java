@@ -52,6 +52,7 @@ import com.android.apksig.internal.apk.v2.V2SchemeConstants;
 import com.android.apksig.internal.apk.v2.V2SchemeVerifier;
 import com.android.apksig.internal.apk.v3.V3SchemeConstants;
 import com.android.apksig.internal.apk.v3.V3SchemeVerifier;
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion;
 import com.android.apksig.internal.apk.v4.V4SchemeVerifier;
 import com.android.apksig.internal.util.AndroidSdkVersion;
 import com.android.apksig.internal.zip.CentralDirectoryRecord;
@@ -588,73 +589,14 @@ public class ApkVerifier {
             }
         }
 
-
         // If there is a v4 scheme signer, make sure that their certificates match.
         // The apkDigest field in the v4 signature should match the selected v2/v3.
         if (result.isVerifiedUsingV4Scheme()) {
-            List<Result.V4SchemeSignerInfo> v4Signers = result.getV4SchemeSigners();
-            if (v4Signers.isEmpty()) {
+            if (result.getV4SchemeSigners().isEmpty() && result.getV42Entries().isEmpty()) {
                 result.addError(Issue.V4_SIG_NO_SIGNATURES);
                 return result;
             }
-
-            List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> digestsFromV4 =
-                    v4Signers.get(0).getContentDigests();
-            if (digestsFromV4.size() != 1) {
-                result.addError(Issue.V4_SIG_UNEXPECTED_DIGESTS, digestsFromV4.size());
-                if (digestsFromV4.isEmpty()) {
-                    return result;
-                }
-            }
-            final byte[] digestFromV4 = digestsFromV4.get(0).getValue();
-
-            if (result.isVerifiedUsingV3Scheme()) {
-                final boolean isV31 = result.isVerifiedUsingV31Scheme();
-                final int expectedSize = isV31 ? 2 : 1;
-                if (v4Signers.size() != expectedSize) {
-                    result.addError(isV31 ? Issue.V41_SIG_NEEDS_TWO_SIGNERS
-                            : Issue.V4_SIG_MULTIPLE_SIGNERS);
-                    return result;
-                }
-
-                checkV4Signer(result.getV3SchemeSigners(), v4Signers.get(0).mCerts, digestFromV4,
-                        result);
-                if (isV31) {
-                    List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> digestsFromV41 =
-                            v4Signers.get(1).getContentDigests();
-                    if (digestsFromV41.size() != 1) {
-                        result.addError(Issue.V4_SIG_UNEXPECTED_DIGESTS, digestsFromV41.size());
-                        if (digestsFromV41.isEmpty()) {
-                            return result;
-                        }
-                    }
-                    final byte[] digestFromV41 = digestsFromV41.get(0).getValue();
-                    checkV4Signer(result.getV31SchemeSigners(), v4Signers.get(1).mCerts,
-                            digestFromV41, result);
-                }
-            } else if (result.isVerifiedUsingV2Scheme()) {
-                if (v4Signers.size() != 1) {
-                    result.addError(Issue.V4_SIG_MULTIPLE_SIGNERS);
-                }
-
-                List<Result.V2SchemeSignerInfo> v2Signers = result.getV2SchemeSigners();
-                if (v2Signers.size() != 1) {
-                    result.addError(Issue.V4_SIG_MULTIPLE_SIGNERS);
-                }
-
-                // Compare certificates.
-                checkV4Certificate(v4Signers.get(0).mCerts, v2Signers.get(0).mCerts, result);
-
-                // Compare digests.
-                final byte[] digestFromV2 = pickBestDigestForV4(
-                        v2Signers.get(0).getContentDigests());
-                if (!Arrays.equals(digestFromV4, digestFromV2)) {
-                    result.addError(Issue.V4_SIG_V2_V3_DIGESTS_MISMATCH, 2, toHex(digestFromV2),
-                            toHex(digestFromV4));
-                }
-            } else {
-                throw new RuntimeException("V4 signature must be also verified with V2/V3");
-            }
+            checkV4AndV42Signers(minSdkVersion, maxSdkVersion, result);
         }
 
         // If the targetSdkVersion has a minimum required signature scheme version then verify
@@ -1239,6 +1181,668 @@ public class ApkVerifier {
         return result;
     }
 
+    private static void checkV4AndV42Signers(
+            int minSdkVersion, int maxSdkVersion, Result result) {
+        if (!result.isVerifiedUsingV32Scheme()
+                && !result.isVerifiedUsingV31Scheme()
+                && !result.isVerifiedUsingV3Scheme()
+                && !result.isVerifiedUsingV2Scheme()) {
+            throw new RuntimeException("V4 signature must be also verified with V2/V3");
+        }
+
+        List<Result.V4SchemeSignerInfo> v4Signers = result.getV4SchemeSigners();
+        Result.V4SchemeSignerInfo defaultV4Signer = null;
+        List<Result.V4SchemeSignerInfo> v41Signers = new ArrayList<>();
+        for (Result.V4SchemeSignerInfo v4Signer : v4Signers) {
+            if (v4Signer.getBlockId() == 0) {
+                if (defaultV4Signer == null && !result.isV4DefaultSignerPlaceholder()) {
+                    defaultV4Signer = v4Signer;
+                } else {
+                    result.addError(Issue.V4_SIG_MULTIPLE_SIGNERS);
+                }
+            } else if (v4Signer.getBlockId()
+                    == V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID) {
+                v41Signers.add(v4Signer);
+            } else {
+                result.addError(Issue.V41_SIG_UNKNOWN_BLOCK_ID, v4Signer.getBlockId());
+            }
+        }
+        if (v41Signers.size() > 1) {
+            result.addError(Issue.V4_SIG_MULTIPLE_SIGNERS);
+            return;
+        }
+
+        checkV42Entries(minSdkVersion, maxSdkVersion, v41Signers, result);
+        if (result.containsErrors()) {
+            return;
+        }
+
+        int firstClassicalDefaultSdk =
+                findFirstSdkUsingClassicalDefaultSlot(result, minSdkVersion, maxSdkVersion);
+        boolean isDefaultSlotActive = (firstClassicalDefaultSdk != -1);
+
+        if (result.isV4DefaultSignerPlaceholder() || defaultV4Signer == null) {
+            if (isDefaultSlotActive) {
+                result.addError(
+                        Issue.V42_SIG_PLACEHOLDER_DEFAULT_SIGNER_USED, firstClassicalDefaultSdk);
+            }
+            return;
+        }
+
+        if (!result.isVerifiedUsingV3Scheme() && !result.isVerifiedUsingV2Scheme()) {
+            if (isDefaultSlotActive) {
+                result.addError(Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
+            }
+            return;
+        }
+
+        List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> digestsFromV4 =
+                defaultV4Signer.getContentDigests();
+        if (digestsFromV4.size() != 1) {
+            result.addError(Issue.V4_SIG_UNEXPECTED_DIGESTS, digestsFromV4.size());
+            if (digestsFromV4.isEmpty()) {
+                return;
+            }
+        }
+        final byte[] digestFromV4 = digestsFromV4.get(0).getValue();
+
+        if (result.isVerifiedUsingV3Scheme()) {
+            checkV4Signer(
+                    result.getV3SchemeSigners(), defaultV4Signer.mCerts, digestFromV4, result);
+        } else {
+            List<Result.V2SchemeSignerInfo> v2Signers = result.getV2SchemeSigners();
+            if (v2Signers.size() != 1) {
+                result.addError(Issue.V4_SIG_MULTIPLE_SIGNERS);
+            }
+            checkV4Certificate(defaultV4Signer.mCerts, v2Signers.get(0).mCerts, result);
+            final byte[] digestFromV2 = pickBestDigestForV4(v2Signers.get(0).getContentDigests());
+            if (!Arrays.equals(digestFromV4, digestFromV2)) {
+                result.addError(
+                        Issue.V4_SIG_V2_V3_DIGESTS_MISMATCH,
+                        2,
+                        toHex(digestFromV2),
+                        toHex(digestFromV4));
+            }
+        }
+    }
+
+    private static void checkV42Entries(
+            int minSdkVersion,
+            int maxSdkVersion,
+            List<Result.V4SchemeSignerInfo> v41Signers,
+            Result result) {
+        List<Result.V42EntryInfo> v42Entries = result.getV42Entries();
+        boolean hasMatchedV42Entry = false;
+
+        // 1. Check for overlapping SDK ranges among supported v1 entries for the same block ID.
+        // Unsupported entry versions are skipped and excluded from overlap checks.
+        for (int i = 0; i < v42Entries.size(); i++) {
+            Result.V42EntryInfo a = v42Entries.get(i);
+            if (a.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1) {
+                continue;
+            }
+            for (int j = i + 1; j < v42Entries.size(); j++) {
+                Result.V42EntryInfo b = v42Entries.get(j);
+                if (b.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1) {
+                    continue;
+                }
+                if (a.getBlockId() == b.getBlockId()) {
+                    int overlapMin = Math.max(a.getMinSdkVersion(), b.getMinSdkVersion());
+                    int overlapMax = Math.min(a.getMaxSdkVersion(), b.getMaxSdkVersion());
+                    if (overlapMin <= overlapMax) {
+                        result.addError(
+                                Issue.V42_SIG_OVERLAPPING_ENTRIES,
+                                a.getBlockId(),
+                                a.getEntryVersion(),
+                                a.getMinSdkVersion(),
+                                a.getMaxSdkVersion(),
+                                b.getMinSdkVersion(),
+                                b.getMaxSdkVersion());
+                    }
+                }
+            }
+        }
+        if (result.containsErrors()) {
+            return;
+        }
+
+        // Warn on any v1 extension entry with an unrecognized block ID.
+        for (Result.V42EntryInfo entry : v42Entries) {
+            if (entry.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1) {
+                continue;
+            }
+            if (entry.getBlockId() != V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID
+                    && entry.getBlockId() != V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID
+                    && entry.getBlockId() != V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID
+                    && entry.getBlockId() != V2SchemeConstants.APK_SIGNATURE_SCHEME_V2_BLOCK_ID) {
+                result.addWarning(
+                        Issue.V42_SIG_UNMATCHED_ENTRY,
+                        entry.getBlockId(),
+                        entry.getMinSdkVersion(),
+                        entry.getMaxSdkVersion());
+            }
+        }
+
+        // 2. If V3.2 verified, cross-check 0x70e1c89f entries and verify SDK coverage.
+        List<int[]> v32CoveredIntervals = new ArrayList<>();
+        if (result.isVerifiedUsingV32Scheme() && result.getV32SchemeSigner() != null) {
+            Result.V32SchemeSignerInfo v32Signer = result.getV32SchemeSigner();
+            Result.V3SchemeSignerInfo classicalV32 = v32Signer.getClassicalSignerInfo();
+            Result.V3SchemeSignerInfo pqcV32 = v32Signer.getPqcSignerInfo();
+
+            if (minSdkVersion <= MIN_SDK_WITH_V32_SUPPORT
+                    && maxSdkVersion >= MIN_SDK_WITH_V32_SUPPORT
+                    && pqcV32.getMinSdkVersion() <= MIN_SDK_WITH_V32_SUPPORT
+                    && pqcV32.getMaxSdkVersion() >= MIN_SDK_WITH_V32_SUPPORT
+                    && !(pqcV32.getMinSdkVersion() == MIN_SDK_WITH_V32_SUPPORT
+                            && pqcV32.getSignerTargetsDevRelease())) {
+                result.addWarning(Issue.V42_SIG_HYBRID_TARGETS_SDK_37, pqcV32.getMinSdkVersion());
+            }
+
+            List<int[]> v32EntryIntervals = new ArrayList<>();
+            for (Result.V42EntryInfo entry : v42Entries) {
+                if (entry.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1
+                        || entry.getBlockId()
+                                != V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID) {
+                    continue;
+                }
+                List<Result.V4SchemeSignerInfo> entrySigners = entry.getSigners();
+                if (entrySigners.size() != 2) {
+                    result.addError(
+                            Issue.V42_SIG_WRONG_SIGNER_COUNT,
+                            entry.getBlockId(),
+                            entrySigners.size(),
+                            2);
+                    return;
+                }
+                Result.V4SchemeSignerInfo s1 = entrySigners.get(0);
+                Result.V4SchemeSignerInfo s2 = entrySigners.get(1);
+                boolean isS1Pqc = ApkSigningBlockUtils.isPqcSigner(s1.mCerts);
+                boolean isS2Pqc = ApkSigningBlockUtils.isPqcSigner(s2.mCerts);
+                if (isS1Pqc == isS2Pqc) {
+                    result.addError(
+                            Issue.V42_SIG_HYBRID_SIGNER_ROLES_MISMATCH,
+                            isS1Pqc ? "PQC" : "classical");
+                    return;
+                }
+                int overlapMin = Math.max(entry.getMinSdkVersion(), pqcV32.getMinSdkVersion());
+                int overlapMax = Math.min(entry.getMaxSdkVersion(), pqcV32.getMaxSdkVersion());
+                if (overlapMin <= overlapMax) {
+                    Result.V4SchemeSignerInfo v4Classical = isS1Pqc ? s2 : s1;
+                    Result.V4SchemeSignerInfo v4Pqc = isS1Pqc ? s1 : s2;
+                    checkV4SingleSignerInfo(classicalV32, v4Classical, result);
+                    checkV4SingleSignerInfo(pqcV32, v4Pqc, result);
+                    if (result.containsErrors()) {
+                        return;
+                    }
+                    v32EntryIntervals.add(
+                            new int[] {entry.getMinSdkVersion(), entry.getMaxSdkVersion()});
+                    if (overlapsV42CheckedWindow(
+                            overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+                        hasMatchedV42Entry = true;
+                    }
+                } else {
+                    result.addWarning(
+                            Issue.V42_SIG_UNMATCHED_ENTRY,
+                            entry.getBlockId(),
+                            entry.getMinSdkVersion(),
+                            entry.getMaxSdkVersion());
+                }
+            }
+
+            int pqcMinReleasedSdk =
+                    pqcV32.getMinSdkVersion() + (pqcV32.getSignerTargetsDevRelease() ? 1 : 0);
+            int hybridMinSdk =
+                    Math.max(
+                            minSdkVersion,
+                            Math.max(MIN_SDK_WITH_V32_SUPPORT, pqcV32.getMinSdkVersion()));
+            int hybridMaxSdk = Math.min(maxSdkVersion, pqcV32.getMaxSdkVersion());
+            int[] gap = findFirstUncoveredRange(hybridMinSdk, hybridMaxSdk, v32EntryIntervals);
+            if (gap != null) {
+                result.addError(
+                        Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
+                        V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        gap[0],
+                        gap[1]);
+                return;
+            }
+            int hybridReleasedMinSdk =
+                    Math.max(
+                            minSdkVersion,
+                            Math.max(MIN_SDK_WITH_V32_SUPPORT, pqcMinReleasedSdk));
+            if (hybridReleasedMinSdk <= hybridMaxSdk) {
+                v32CoveredIntervals.add(new int[] {hybridReleasedMinSdk, hybridMaxSdk});
+            }
+        } else {
+            for (Result.V42EntryInfo entry : v42Entries) {
+                if (entry.getEntryVersion() == V4ExtensionRegion.ENTRY_VERSION_1
+                        && entry.getBlockId()
+                                == V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID) {
+                    result.addWarning(
+                            Issue.V42_SIG_UNMATCHED_ENTRY,
+                            entry.getBlockId(),
+                            entry.getMinSdkVersion(),
+                            entry.getMaxSdkVersion());
+                }
+            }
+        }
+
+        // 3. Cross-check V3.1 signers against V4.1 SigningInfoBlock and/or 0x1b93ad61 V4.2 entries.
+        List<Result.V42EntryInfo> v31V42Entries = new ArrayList<>();
+        for (Result.V42EntryInfo entry : v42Entries) {
+            if (entry.getEntryVersion() == V4ExtensionRegion.ENTRY_VERSION_1
+                    && entry.getBlockId() == V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID) {
+                v31V42Entries.add(entry);
+            }
+        }
+
+        if (result.isVerifiedUsingV31Scheme()) {
+            List<Result.V3SchemeSignerInfo> v31Signers = result.getV31SchemeSigners();
+
+            Set<Result.V3SchemeSignerInfo> entryMatchedV31Signers = new HashSet<>();
+            Map<Result.V3SchemeSignerInfo, List<Result.V42EntryInfo>> entriesByV31Signer =
+                    new HashMap<>();
+            for (Result.V42EntryInfo entry : v31V42Entries) {
+                if (entry.getSigners().size() != 1) {
+                    result.addError(
+                            Issue.V42_SIG_WRONG_SIGNER_COUNT,
+                            entry.getBlockId(),
+                            entry.getSigners().size(),
+                            1);
+                    return;
+                }
+                Result.V4SchemeSignerInfo v4EntrySigner = entry.getSigners().get(0);
+                List<Result.V3SchemeSignerInfo> matchedV31List = new ArrayList<>();
+                for (Result.V3SchemeSignerInfo v31Signer : v31Signers) {
+                    int overlapMin =
+                            Math.max(entry.getMinSdkVersion(), v31Signer.getMinSdkVersion());
+                    int overlapMax =
+                            Math.min(entry.getMaxSdkVersion(), v31Signer.getMaxSdkVersion());
+                    if (overlapMin <= overlapMax) {
+                        matchedV31List.add(v31Signer);
+                    }
+                }
+                if (matchedV31List.isEmpty()) {
+                    result.addWarning(
+                            Issue.V42_SIG_UNMATCHED_ENTRY,
+                            entry.getBlockId(),
+                            entry.getMinSdkVersion(),
+                            entry.getMaxSdkVersion());
+                } else {
+                    for (Result.V3SchemeSignerInfo matchedV31 : matchedV31List) {
+                        entryMatchedV31Signers.add(matchedV31);
+                        checkV4SingleSignerInfo(matchedV31, v4EntrySigner, result);
+                        if (result.containsErrors()) {
+                            return;
+                        }
+                        entriesByV31Signer
+                                .computeIfAbsent(matchedV31, k -> new ArrayList<>())
+                                .add(entry);
+                        int overlapMin =
+                                Math.max(entry.getMinSdkVersion(), matchedV31.getMinSdkVersion());
+                        int overlapMax =
+                                Math.min(entry.getMaxSdkVersion(), matchedV31.getMaxSdkVersion());
+                        if (overlapsV42CheckedWindow(
+                                overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+                            hasMatchedV42Entry = true;
+                        }
+                    }
+                }
+            }
+
+            Result.V3SchemeSignerInfo v41CoveredSigner = null;
+            if (!v41Signers.isEmpty()) {
+                Result.V4SchemeSignerInfo v41Signer = v41Signers.get(0);
+                if (v31Signers.size() == 1 && v31V42Entries.isEmpty()) {
+                    v41CoveredSigner = v31Signers.get(0);
+                } else {
+                    for (Result.V3SchemeSignerInfo candidate : v31Signers) {
+                        if (entryMatchedV31Signers.contains(candidate)) {
+                            continue;
+                        }
+                        try {
+                            if (candidate.getCertificate() != null
+                                    && v41Signer.getCertificate() != null
+                                    && Arrays.equals(
+                                            candidate.getCertificate().getEncoded(),
+                                            v41Signer.getCertificate().getEncoded())) {
+                                v41CoveredSigner = candidate;
+                                break;
+                            }
+                        } catch (CertificateEncodingException e) {
+                            throw new RuntimeException("Failed to encode APK signer cert", e);
+                        }
+                    }
+                    if (v41CoveredSigner == null) {
+                        for (Result.V3SchemeSignerInfo candidate : v31Signers) {
+                            try {
+                                if (candidate.getCertificate() != null
+                                        && v41Signer.getCertificate() != null
+                                        && Arrays.equals(
+                                                candidate.getCertificate().getEncoded(),
+                                                v41Signer.getCertificate().getEncoded())) {
+                                    v41CoveredSigner = candidate;
+                                    break;
+                                }
+                            } catch (CertificateEncodingException e) {
+                                throw new RuntimeException("Failed to encode APK signer cert", e);
+                            }
+                        }
+                    }
+                    if (v41CoveredSigner == null) {
+                        v41CoveredSigner = v31Signers.get(0);
+                    }
+                }
+                checkV4SingleSignerInfo(v41CoveredSigner, v41Signer, result);
+                if (result.containsErrors()) {
+                    return;
+                }
+            }
+
+            for (Result.V3SchemeSignerInfo v31Signer : v31Signers) {
+                if (v31Signer == v41CoveredSigner) {
+                    continue;
+                }
+                List<int[]> coveredIntervals = new ArrayList<>(v32CoveredIntervals);
+                List<Result.V42EntryInfo> signerEntries = entriesByV31Signer.get(v31Signer);
+                if (signerEntries != null) {
+                    for (Result.V42EntryInfo entry : signerEntries) {
+                        // Devices running SDK <= 37 (AndroidSdkVersion.C) do not read the V4.2
+                        // extension region, so a 0x1b93ad61 extension entry only covers SDK >= 38.
+                        int effEntryMin =
+                                Math.max(AndroidSdkVersion.C + 1, entry.getMinSdkVersion());
+                        if (effEntryMin <= entry.getMaxSdkVersion()) {
+                            coveredIntervals.add(new int[] {effEntryMin, entry.getMaxSdkVersion()});
+                        }
+                    }
+                }
+                // Only adjust +1 at the SDK 37 boundary (where 0x1b93ad61 entries are clamped to
+                // >= 38 while released SDK 37 falls back to V3.0). For encoded minSdkVersion >= 38,
+                // pre-bump dev devices at SDK_INT == minSdkVersion read V4.2 entries, so coverage
+                // must start at minSdkVersion itself.
+                int v31MinCoverageSdk =
+                        v31Signer.getMinSdkVersion()
+                                + (v31Signer.getSignerTargetsDevRelease()
+                                                && v31Signer.getMinSdkVersion()
+                                                        == AndroidSdkVersion.C
+                                        ? 1
+                                        : 0);
+                int v31MinSdk =
+                        Math.max(
+                                minSdkVersion,
+                                Math.max(MIN_SDK_WITH_V31_SUPPORT, v31MinCoverageSdk));
+                int v31MaxSdk = Math.min(maxSdkVersion, v31Signer.getMaxSdkVersion());
+                int[] gap = findFirstUncoveredRange(v31MinSdk, v31MaxSdk, coveredIntervals);
+                if (gap != null) {
+                    if (gap[0] <= AndroidSdkVersion.C && v41Signers.isEmpty()) {
+                        result.addError(Issue.V41_SIG_NEEDS_TWO_SIGNERS);
+                    } else {
+                        result.addError(
+                                Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
+                                V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                                gap[0],
+                                gap[1]);
+                    }
+                    return;
+                }
+            }
+        } else {
+            if (!v41Signers.isEmpty()) {
+                result.addError(Issue.V4_SIG_MULTIPLE_SIGNERS);
+                return;
+            }
+            for (Result.V42EntryInfo entry : v31V42Entries) {
+                result.addWarning(
+                        Issue.V42_SIG_UNMATCHED_ENTRY,
+                        entry.getBlockId(),
+                        entry.getMinSdkVersion(),
+                        entry.getMaxSdkVersion());
+            }
+        }
+
+        // 4. Cross-check 0xf05368c0 (V3.0) V4.2 entries against V3.0 signers.
+        for (Result.V42EntryInfo entry : v42Entries) {
+            if (entry.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1
+                    || entry.getBlockId() != V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID) {
+                continue;
+            }
+            if (!result.isVerifiedUsingV3Scheme()) {
+                result.addWarning(
+                        Issue.V42_SIG_UNMATCHED_ENTRY,
+                        entry.getBlockId(),
+                        entry.getMinSdkVersion(),
+                        entry.getMaxSdkVersion());
+                continue;
+            }
+            if (entry.getSigners().size() != 1) {
+                result.addError(
+                        Issue.V42_SIG_WRONG_SIGNER_COUNT,
+                        entry.getBlockId(),
+                        entry.getSigners().size(),
+                        1);
+                return;
+            }
+            Result.V4SchemeSignerInfo v4EntrySigner = entry.getSigners().get(0);
+            boolean matchedAny = false;
+            for (Result.V3SchemeSignerInfo v3Signer : result.getV3SchemeSigners()) {
+                int overlapMin = Math.max(entry.getMinSdkVersion(), v3Signer.getMinSdkVersion());
+                int overlapMax = Math.min(entry.getMaxSdkVersion(), v3Signer.getMaxSdkVersion());
+                if (overlapMin <= overlapMax) {
+                    matchedAny = true;
+                    checkV4SingleSignerInfo(v3Signer, v4EntrySigner, result);
+                    if (result.containsErrors()) {
+                        return;
+                    }
+                    if (overlapsV42CheckedWindow(
+                            overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+                        hasMatchedV42Entry = true;
+                    }
+                }
+            }
+            if (!matchedAny) {
+                result.addWarning(
+                        Issue.V42_SIG_UNMATCHED_ENTRY,
+                        entry.getBlockId(),
+                        entry.getMinSdkVersion(),
+                        entry.getMaxSdkVersion());
+            }
+        }
+
+        // 5. Cross-check 0x7109871a (V2) V4.2 entries against the V2 signer.
+        for (Result.V42EntryInfo entry : v42Entries) {
+            if (entry.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1
+                    || entry.getBlockId() != V2SchemeConstants.APK_SIGNATURE_SCHEME_V2_BLOCK_ID) {
+                continue;
+            }
+            if (!result.isVerifiedUsingV2Scheme()) {
+                result.addWarning(
+                        Issue.V42_SIG_UNMATCHED_ENTRY,
+                        entry.getBlockId(),
+                        entry.getMinSdkVersion(),
+                        entry.getMaxSdkVersion());
+                continue;
+            }
+            if (entry.getSigners().size() != 1) {
+                result.addError(
+                        Issue.V42_SIG_WRONG_SIGNER_COUNT,
+                        entry.getBlockId(),
+                        entry.getSigners().size(),
+                        1);
+                return;
+            }
+            int overlapMin = Math.max(entry.getMinSdkVersion(), AndroidSdkVersion.N);
+            int overlapMax = entry.getMaxSdkVersion();
+            if (overlapMin > overlapMax) {
+                result.addWarning(
+                        Issue.V42_SIG_UNMATCHED_ENTRY,
+                        entry.getBlockId(),
+                        entry.getMinSdkVersion(),
+                        entry.getMaxSdkVersion());
+                continue;
+            }
+            List<Result.V2SchemeSignerInfo> v2Signers = result.getV2SchemeSigners();
+            if (v2Signers.size() != 1) {
+                result.addError(Issue.V4_SIG_MULTIPLE_SIGNERS);
+                return;
+            }
+            checkV4SingleSignerInfo(v2Signers.get(0), entry.getSigners().get(0), result);
+            if (result.containsErrors()) {
+                return;
+            }
+            if (overlapsV42CheckedWindow(overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+                hasMatchedV42Entry = true;
+            }
+        }
+
+        if (!result.containsErrors()) {
+            result.mVerifiedUsingV42ExtensionRegion = hasMatchedV42Entry;
+        }
+    }
+
+    private static boolean overlapsV42CheckedWindow(
+            int overlapMin, int overlapMax, int minSdkVersion, int maxSdkVersion) {
+        int windowMin = Math.max(minSdkVersion, AndroidSdkVersion.C + 1);
+        return Math.max(windowMin, overlapMin) <= Math.min(maxSdkVersion, overlapMax);
+    }
+
+    private static void checkV4SingleSignerInfo(
+            Result.V3SchemeSignerInfo v3Signer,
+            Result.V4SchemeSignerInfo v4Signer,
+            Result result) {
+        checkV4SingleSignerInfo(
+                v3Signer.mCerts, v3Signer.getContentDigests(), 3, v4Signer, result);
+    }
+
+    private static void checkV4SingleSignerInfo(
+            Result.V2SchemeSignerInfo v2Signer,
+            Result.V4SchemeSignerInfo v4Signer,
+            Result result) {
+        checkV4SingleSignerInfo(
+                v2Signer.mCerts, v2Signer.getContentDigests(), 2, v4Signer, result);
+    }
+
+    private static void checkV4SingleSignerInfo(
+            List<X509Certificate> apkSignerCerts,
+            List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> apkContentDigests,
+            int schemeVersion,
+            Result.V4SchemeSignerInfo v4Signer,
+            Result result) {
+        List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> digestsFromV4 =
+                v4Signer.getContentDigests();
+        if (digestsFromV4.size() != 1) {
+            result.addError(Issue.V4_SIG_UNEXPECTED_DIGESTS, digestsFromV4.size());
+            if (digestsFromV4.isEmpty()) {
+                return;
+            }
+        }
+        byte[] digestFromV4 = digestsFromV4.get(0).getValue();
+        checkV4Certificate(v4Signer.mCerts, apkSignerCerts, result);
+        byte[] digestFromApk = pickBestDigestForV4(apkContentDigests);
+        if (!Arrays.equals(digestFromV4, digestFromApk)) {
+            result.addError(
+                    Issue.V4_SIG_V2_V3_DIGESTS_MISMATCH,
+                    schemeVersion,
+                    toHex(digestFromApk),
+                    toHex(digestFromV4));
+        }
+    }
+
+    private static int findFirstSdkUsingClassicalDefaultSlot(
+            Result result, int minSdkVersion, int maxSdkVersion) {
+        int startSdk = Math.max(minSdkVersion, AndroidSdkVersion.N);
+        if (startSdk > maxSdkVersion) {
+            return -1;
+        }
+        List<int[]> coveredIntervals = new ArrayList<>();
+        if (result.isVerifiedUsingV32Scheme() && result.getV32SchemeSigner() != null) {
+            Result.V3SchemeSignerInfo pqc = result.getV32SchemeSigner().getPqcSignerInfo();
+            if (pqc != null) {
+                // When SIGNER_TARGETS_DEV_RELEASE_ATTR_ID is set on minSdkVersion X and a
+                // classical V2/V3.0 signer covers released SDK X, devices on released SDK X
+                // fall back to the classical default slot, so V3.2 only covers released SDKs
+                // from X + 1 onward.
+                int minReleased =
+                        pqc.getMinSdkVersion()
+                                + (pqc.getSignerTargetsDevRelease()
+                                                && hasV2OrV30CoveringSdk(
+                                                        result, pqc.getMinSdkVersion())
+                                        ? 1
+                                        : 0);
+                int s = Math.max(MIN_SDK_WITH_V32_SUPPORT, minReleased);
+                int e = pqc.getMaxSdkVersion();
+                if (s <= e) {
+                    coveredIntervals.add(new int[] {s, e});
+                }
+            }
+        }
+        if (result.isVerifiedUsingV31Scheme()) {
+            for (Result.V3SchemeSignerInfo v31 : result.getV31SchemeSigners()) {
+                int minReleased =
+                        v31.getMinSdkVersion()
+                                + (v31.getSignerTargetsDevRelease()
+                                                && hasV2OrV30CoveringSdk(
+                                                        result, v31.getMinSdkVersion())
+                                        ? 1
+                                        : 0);
+                int s = Math.max(MIN_SDK_WITH_V31_SUPPORT, minReleased);
+                int e = v31.getMaxSdkVersion();
+                if (s <= e) {
+                    coveredIntervals.add(new int[] {s, e});
+                }
+            }
+        }
+        int[] gap = findFirstUncoveredRange(startSdk, maxSdkVersion, coveredIntervals);
+        return gap != null ? gap[0] : -1;
+    }
+
+    private static boolean hasV2OrV30CoveringSdk(Result result, int sdkVersion) {
+        if (result.isVerifiedUsingV3Scheme()) {
+            for (Result.V3SchemeSignerInfo v3 : result.getV3SchemeSigners()) {
+                if (v3.getMinSdkVersion() <= sdkVersion && sdkVersion <= v3.getMaxSdkVersion()) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return result.isVerifiedUsingV2Scheme();
+    }
+
+    private static int[] findFirstUncoveredRange(
+            int rangeMin, int rangeMax, List<int[]> intervals) {
+        if (rangeMin > rangeMax) {
+            return null;
+        }
+        List<int[]> sorted = new ArrayList<>();
+        for (int[] iv : intervals) {
+            if (iv[0] <= iv[1]) {
+                sorted.add(iv);
+            }
+        }
+        sorted.sort(
+                (a, b) -> {
+                    int cmp = Integer.compare(a[0], b[0]);
+                    return cmp != 0 ? cmp : Integer.compare(a[1], b[1]);
+                });
+        long cursor = rangeMin;
+        for (int[] iv : sorted) {
+            if (iv[1] < cursor) {
+                continue;
+            }
+            if (iv[0] > cursor) {
+                int gapEnd = (int) Math.min((long) rangeMax, (long) iv[0] - 1L);
+                return new int[] {(int) cursor, gapEnd};
+            }
+            cursor = Math.max(cursor, (long) iv[1] + 1L);
+            if (cursor > rangeMax) {
+                return null;
+            }
+        }
+        if (cursor <= rangeMax) {
+            return new int[] {(int) cursor, rangeMax};
+        }
+        return null;
+    }
+
     private static void checkV4Signer(List<Result.V3SchemeSignerInfo> v3Signers,
             List<X509Certificate> v4Certs, byte[] digestFromV4, Result result) {
         if (v3Signers.size() != 1) {
@@ -1403,6 +2007,7 @@ public class ApkVerifier {
         private final List<V3SchemeSignerInfo> mV3SchemeSigners = new ArrayList<>();
         private final List<V3SchemeSignerInfo> mV31SchemeSigners = new ArrayList<>();
         private final List<V4SchemeSignerInfo> mV4SchemeSigners = new ArrayList<>();
+        private final List<V42EntryInfo> mV42Entries = new ArrayList<>();
         private SourceStampInfo mSourceStampInfo;
         private V32SchemeSignerInfo mV32SchemeSigner;
 
@@ -1413,6 +2018,8 @@ public class ApkVerifier {
         private boolean mVerifiedUsingV31Scheme;
         private boolean mVerifiedUsingV32Scheme;
         private boolean mVerifiedUsingV4Scheme;
+        private boolean mVerifiedUsingV42ExtensionRegion;
+        private boolean mV4DefaultSignerIsPlaceholder;
         private boolean mSourceStampVerified;
         private boolean mWarningsAsErrors;
         private SigningCertificateLineage mSigningCertificateLineage;
@@ -1466,6 +2073,24 @@ public class ApkVerifier {
          */
         public boolean isVerifiedUsingV4Scheme() {
             return mVerifiedUsingV4Scheme;
+        }
+
+        /**
+         * Returns {@code true} if the APK's APK Signature Scheme v4 signature verified and at least
+         * one verified v4.2 extension entry matched an active APK Signing Block signer.
+         */
+        public boolean isVerifiedUsingV42ExtensionRegion() {
+            return mVerifiedUsingV4Scheme
+                    && mVerifiedUsingV42ExtensionRegion
+                    && !containsErrors();
+        }
+
+        /**
+         * Returns {@code true} if the APK's APK Signature Scheme v4 default signer slot holds the
+         * placeholder record (algorithm ID {@code 0}).
+         */
+        public boolean isV4DefaultSignerPlaceholder() {
+            return mV4DefaultSignerIsPlaceholder;
         }
 
         /**
@@ -1557,6 +2182,14 @@ public class ApkVerifier {
          */
         public List<V4SchemeSignerInfo> getV4SchemeSigners() {
             return mV4SchemeSigners;
+        }
+
+        /**
+         * Returns information about APK Signature Scheme v4.2 extension entries associated with the
+         * APK's v4 signature.
+         */
+        public List<V42EntryInfo> getV42Entries() {
+            return mV42Entries;
         }
 
         /**
@@ -1677,14 +2310,12 @@ public class ApkVerifier {
                     break;
                 case VERSION_APK_SIGNATURE_SCHEME_V4:
                     mVerifiedUsingV4Scheme = source.verified;
+                    mV4DefaultSignerIsPlaceholder = source.isDefaultSignerPlaceholder;
                     for (ApkSigningBlockUtils.Result.SignerInfo signer : source.signers) {
                         mV4SchemeSigners.add(new V4SchemeSignerInfo(signer));
                     }
                     for (ApkSigningBlockUtils.Result.V42EntryInfo entry : source.v42Entries) {
-                        for (ApkSigningBlockUtils.Result.SignerInfo signer : entry.signers) {
-                            mErrors.addAll(signer.getErrors());
-                            mWarnings.addAll(signer.getWarnings());
-                        }
+                        mV42Entries.add(new V42EntryInfo(entry));
                     }
                     break;
                 case VERSION_SOURCE_STAMP:
@@ -1896,6 +2527,28 @@ public class ApkVerifier {
                     }
                 }
             }
+            if (!mV4SchemeSigners.isEmpty()) {
+                for (V4SchemeSignerInfo signer : mV4SchemeSigners) {
+                    if (signer.containsErrors()) {
+                        return true;
+                    }
+                    if (mWarningsAsErrors && !signer.getWarnings().isEmpty()) {
+                        return true;
+                    }
+                }
+            }
+            if (!mV42Entries.isEmpty()) {
+                for (V42EntryInfo entry : mV42Entries) {
+                    for (V4SchemeSignerInfo signer : entry.getSigners()) {
+                        if (signer.containsErrors()) {
+                            return true;
+                        }
+                        if (mWarningsAsErrors && !signer.getWarnings().isEmpty()) {
+                            return true;
+                        }
+                    }
+                }
+            }
             if (mSourceStampInfo != null) {
                 if (mSourceStampInfo.containsErrors()) {
                     return true;
@@ -1947,6 +2600,24 @@ public class ApkVerifier {
                     errors.addAll(signer.mErrors);
                     if (mWarningsAsErrors) {
                         errors.addAll(signer.getWarnings());
+                    }
+                }
+            }
+            if (!mV4SchemeSigners.isEmpty()) {
+                for (V4SchemeSignerInfo signer : mV4SchemeSigners) {
+                    errors.addAll(signer.mErrors);
+                    if (mWarningsAsErrors) {
+                        errors.addAll(signer.getWarnings());
+                    }
+                }
+            }
+            if (!mV42Entries.isEmpty()) {
+                for (V42EntryInfo entry : mV42Entries) {
+                    for (V4SchemeSignerInfo signer : entry.getSigners()) {
+                        errors.addAll(signer.mErrors);
+                        if (mWarningsAsErrors) {
+                            errors.addAll(signer.getWarnings());
+                        }
                     }
                 }
             }
@@ -2303,6 +2974,9 @@ public class ApkVerifier {
          */
         public static class V4SchemeSignerInfo {
             private final int mIndex;
+            private final int mBlockId;
+            private final int mMinSdkVersion;
+            private final int mMaxSdkVersion;
             private final List<X509Certificate> mCerts;
 
             private final List<IssueWithParams> mErrors;
@@ -2312,6 +2986,9 @@ public class ApkVerifier {
 
             private V4SchemeSignerInfo(ApkSigningBlockUtils.Result.SignerInfo result) {
                 mIndex = result.index;
+                mBlockId = result.blockId;
+                mMinSdkVersion = result.minSdkVersion;
+                mMaxSdkVersion = result.maxSdkVersion;
                 mCerts = result.certs;
                 mErrors = result.getErrors();
                 mWarnings = result.getWarnings();
@@ -2324,6 +3001,30 @@ public class ApkVerifier {
              */
             public int getIndex() {
                 return mIndex;
+            }
+
+            /**
+             * Returns the block ID associated with this V4 signer ({@code 0} for the legacy default
+             * signer).
+             */
+            public int getBlockId() {
+                return mBlockId;
+            }
+
+            /**
+             * Returns the minimum SDK version targeted by this V4 signer entry, or {@code 0} for
+             * legacy header signers.
+             */
+            public int getMinSdkVersion() {
+                return mMinSdkVersion;
+            }
+
+            /**
+             * Returns the maximum SDK version targeted by this V4 signer entry, or {@code 0} for
+             * legacy header signers.
+             */
+            public int getMaxSdkVersion() {
+                return mMaxSdkVersion;
             }
 
             /**
@@ -2360,6 +3061,57 @@ public class ApkVerifier {
 
             public List<ApkSigningBlockUtils.Result.SignerInfo.ContentDigest> getContentDigests() {
                 return mContentDigests;
+            }
+        }
+
+        /**
+         * Information about an entry in the APK Signature Scheme v4.2 extension region.
+         */
+        public static class V42EntryInfo {
+            private final int mBlockId;
+            private final int mMinSdkVersion;
+            private final int mMaxSdkVersion;
+            private final int mEntryVersion;
+            private final List<V4SchemeSignerInfo> mSigners;
+
+            private V42EntryInfo(ApkSigningBlockUtils.Result.V42EntryInfo entry) {
+                mBlockId = entry.blockId;
+                mMinSdkVersion = entry.minSdkVersion;
+                mMaxSdkVersion = entry.maxSdkVersion;
+                mEntryVersion = entry.entryVersion;
+                List<V4SchemeSignerInfo> signers = new ArrayList<>(entry.signers.size());
+                for (ApkSigningBlockUtils.Result.SignerInfo s : entry.signers) {
+                    signers.add(new V4SchemeSignerInfo(s));
+                }
+                mSigners = Collections.unmodifiableList(signers);
+            }
+
+            /** Returns the APK Signing Block ID targeted by this entry. */
+            public int getBlockId() {
+                return mBlockId;
+            }
+
+            /** Returns the minimum SDK version targeted by this entry. */
+            public int getMinSdkVersion() {
+                return mMinSdkVersion;
+            }
+
+            /** Returns the maximum SDK version targeted by this entry. */
+            public int getMaxSdkVersion() {
+                return mMaxSdkVersion;
+            }
+
+            /** Returns the entry format version of this entry. */
+            public int getEntryVersion() {
+                return mEntryVersion;
+            }
+
+            /**
+             * Returns the verified V4 signer records in this entry, or an empty list if the entry
+             * used an unsupported {@code entry_version} and was skipped.
+             */
+            public List<V4SchemeSignerInfo> getSigners() {
+                return mSigners;
             }
         }
 
@@ -3788,6 +4540,103 @@ public class ApkVerifier {
          * </ul>
          */
         V42_SIG_MALFORMED_ENTRY("V4.2 signature extension entry could not be parsed: %1$s"),
+
+        /**
+         * No V4.2 extension region entry covers the SDK range required by an APK Signing Block
+         * signer.
+         *
+         * <ul>
+         *   <li>Parameter 1: block ID ({@code Integer})
+         *   <li>Parameter 2: uncovered minimum SDK version ({@code Integer})
+         *   <li>Parameter 3: uncovered maximum SDK version ({@code Integer})
+         * </ul>
+         */
+        V42_SIG_MISSING_ENTRY_FOR_SIGNER(
+                "No V4.2 signature extension entry covers SDK range [%2$d, %3$d] for block ID"
+                        + " %1$#x"),
+
+        /**
+         * An APK is signed with both APK Signature Scheme v3.2 (targeting SDK 37) and v4. Android
+         * 17 (SDK 37) rejects v4 signatures when a v3.2 hybrid signer is selected.
+         *
+         * <ul>
+         *   <li>Parameter 1: hybrid signer minimum SDK version ({@code Integer})
+         * </ul>
+         */
+        V42_SIG_HYBRID_TARGETS_SDK_37(
+                "APK is signed with both APK Signature Scheme v3.2 (minSdkVersion %1$d) and v4;"
+                        + " Android 17 (SDK 37) rejects v4 signatures when a v3.2 hybrid signer is"
+                        + " selected"),
+
+        /**
+         * Two V4.2 extension region entries with the same block ID and entry version have
+         * overlapping SDK ranges.
+         *
+         * <ul>
+         *   <li>Parameter 1: block ID ({@code Integer})
+         *   <li>Parameter 2: entry version ({@code Integer})
+         *   <li>Parameter 3: first entry minSdkVersion ({@code Integer})
+         *   <li>Parameter 4: first entry maxSdkVersion ({@code Integer})
+         *   <li>Parameter 5: second entry minSdkVersion ({@code Integer})
+         *   <li>Parameter 6: second entry maxSdkVersion ({@code Integer})
+         * </ul>
+         */
+        V42_SIG_OVERLAPPING_ENTRIES(
+                "V4.2 signature extension entries for block ID %1$#x (entry version %2$d) have"
+                        + " overlapping SDK ranges: [%3$d, %4$d] and [%5$d, %6$d]"),
+
+        /**
+         * A V4.2 extension region entry does not contain the number of signers required by its APK
+         * Signing Block signer.
+         *
+         * <ul>
+         *   <li>Parameter 1: block ID ({@code Integer})
+         *   <li>Parameter 2: actual signer count ({@code Integer})
+         *   <li>Parameter 3: expected signer count ({@code Integer})
+         * </ul>
+         */
+        V42_SIG_WRONG_SIGNER_COUNT(
+                "V4.2 signature extension entry for block ID %1$#x has %2$d signer(s), expected"
+                        + " %3$d"),
+
+        /**
+         * The V4 default signer slot holds a placeholder record, but a classical V2 or V3.0 signer
+         * is active for at least part of the APK's supported SDK range.
+         *
+         * <ul>
+         *   <li>Parameter 1: first SDK version requiring the default signer ({@code Integer})
+         * </ul>
+         */
+        V42_SIG_PLACEHOLDER_DEFAULT_SIGNER_USED(
+                "V4 signature uses a placeholder default signer, but a V2 or V3.0 classical signer"
+                        + " is active for SDK version %1$d"),
+
+        /**
+         * A V4.2 extension region entry for the APK Signature Scheme v3.2 hybrid block does not
+         * contain one classical signer and one PQC signer.
+         *
+         * <ul>
+         *   <li>Parameter 1: duplicate signer type ({@code "classical"} or {@code "PQC"})
+         *       ({@code String})
+         * </ul>
+         */
+        V42_SIG_HYBRID_SIGNER_ROLES_MISMATCH(
+                "V4.2 signature extension entry for v3.2 hybrid block must contain one classical"
+                        + " and one PQC signer, but both signers are %1$s"),
+
+        /**
+         * A V4.2 extension region entry does not match any active APK Signing Block signer in the
+         * verified SDK range.
+         *
+         * <ul>
+         *   <li>Parameter 1: block ID ({@code Integer})
+         *   <li>Parameter 2: entry minimum SDK version ({@code Integer})
+         *   <li>Parameter 3: entry maximum SDK version ({@code Integer})
+         * </ul>
+         */
+        V42_SIG_UNMATCHED_ENTRY(
+                "V4.2 signature extension entry (block ID %1$#x, SDK %2$d..%3$d) does not match"
+                        + " any active APK Signing Block signer"),
 
         /**
          * The signer used to sign APK Signature Scheme V2/V3 signature does not match the signer

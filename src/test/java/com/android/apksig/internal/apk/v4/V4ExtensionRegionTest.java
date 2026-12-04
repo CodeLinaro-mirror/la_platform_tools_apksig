@@ -3207,7 +3207,9 @@ public class V4ExtensionRegionTest {
             assertFalse(apkResult.isVerified());
             assertTrue(apkResult.containsErrors());
             assertTrue(
-                    hasIssue(apkResult.getErrors(), ApkVerifier.Issue.V4_SIG_NO_SIGNATURES));
+                    hasIssue(
+                            apkResult.getErrors(),
+                            ApkVerifier.Issue.V42_SIG_PLACEHOLDER_DEFAULT_SIGNER_USED));
 
             ApkVerifier.Result noExtApkResult =
                     new ApkVerifier.Builder(apk)

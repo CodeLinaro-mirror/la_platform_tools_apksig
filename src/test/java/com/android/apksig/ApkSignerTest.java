@@ -4346,6 +4346,17 @@ public class ApkSignerTest {
                 verifyV42RecordSignature(
                         signedApk.length(), hashingInfo, pqcRecord, entry.encodePrefix());
             }
+
+            ApkVerifier.Result verifyResult = verify(signedApk, null);
+            assertVerified(verifyResult);
+            assertTrue(verifyResult.isVerifiedUsingV4Scheme());
+            assertTrue(verifyResult.isVerifiedUsingV42ExtensionRegion());
+            assertFalse(verifyResult.isV4DefaultSignerPlaceholder());
+            assertResultContainsV4Signers(
+                    verifyResult,
+                    FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                    SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                    ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
         } finally {
             if (addedProvider != null) {
                 Security.removeProvider(addedProvider.getName());
@@ -4605,7 +4616,31 @@ public class ApkSignerTest {
                         reconHashingInfo,
                         reconEntry.signingInfos.get(1),
                         reconEntry.encodePrefix());
+
+                File reconstructedIdsigFile = mTemporaryFolder.newFile();
+                Files.write(reconstructedIdsigFile.toPath(), reconstructedBytes);
+                ApkVerifier.Result reconstructedVerify =
+                        new ApkVerifier.Builder(signedApk)
+                                .setV4SignatureFile(reconstructedIdsigFile)
+                                .setMinCheckedPlatformVersion(
+                                        V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT)
+                                .build()
+                                .verify();
+                assertVerified(reconstructedVerify);
+                assertTrue(reconstructedVerify.isVerifiedUsingV42ExtensionRegion());
+                assertTrue(reconstructedVerify.isV4DefaultSignerPlaceholder());
             }
+
+            ApkVerifier.Result verifyResult =
+                    verify(signedApk, V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT);
+            assertVerified(verifyResult);
+            assertTrue(verifyResult.isVerifiedUsingV4Scheme());
+            assertTrue(verifyResult.isVerifiedUsingV42ExtensionRegion());
+            assertTrue(verifyResult.isV4DefaultSignerPlaceholder());
+            assertResultContainsV4Signers(
+                    verifyResult,
+                    SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                    ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
         } finally {
             if (addedProvider != null) {
                 Security.removeProvider(addedProvider.getName());
@@ -4734,6 +4769,18 @@ public class ApkSignerTest {
                         entry.encodePrefix());
             }
 
+            ApkVerifier.Result verifyResult = verify(signedApk, null);
+            assertVerified(verifyResult);
+            assertTrue(verifyResult.isVerifiedUsingV4Scheme());
+            assertTrue(verifyResult.isVerifiedUsingV42ExtensionRegion());
+            assertFalse(verifyResult.isV4DefaultSignerPlaceholder());
+            assertResultContainsV4Signers(
+                    verifyResult,
+                    FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                    SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                    ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                    THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
+
             // Also verify DefaultApkSignerEngine.produceV4SignatureArtifacts(DataSource) and
             // backward-compatible 2-arg produceV4Signature(DataSource, OutputStream) for a
             // hybrid + V3.0 classical config with minSdkVersion >= 39 (no SDK 37 warning).
@@ -4776,6 +4823,11 @@ public class ApkSignerTest {
             apkSigner39.sign();
             assertTrue(apkSigner39.getWarnings().isEmpty());
             assertTrue(idsigFile39.exists());
+            // Pass AndroidSdkVersion.P (28) because signedApk39 disables V1 and V2 signing.
+            ApkVerifier.Result verifyResult39 = verify(signedApk39, AndroidSdkVersion.P);
+            assertVerified(verifyResult39);
+            assertTrue(verifyResult39.isVerifiedUsingV4Scheme());
+            assertTrue(verifyResult39.isVerifiedUsingV42ExtensionRegion());
 
             DefaultApkSignerEngine engine39 =
                     new DefaultApkSignerEngine.Builder(
@@ -5280,6 +5332,11 @@ public class ApkSignerTest {
         List<X509Certificate> v4Signers = new ArrayList<>();
         for (ApkVerifier.Result.V4SchemeSignerInfo signer : result.getV4SchemeSigners()) {
             v4Signers.addAll(signer.getCertificates());
+        }
+        for (ApkVerifier.Result.V42EntryInfo entry : result.getV42Entries()) {
+            for (ApkVerifier.Result.V4SchemeSignerInfo signer : entry.getSigners()) {
+                v4Signers.addAll(signer.getCertificates());
+            }
         }
         assertTrue("Expected V4 signers: " + getAllSubjectNamesFrom(expectedSigners)
                         + ", actual V4 signers: " + getAllSubjectNamesFrom(v4Signers),

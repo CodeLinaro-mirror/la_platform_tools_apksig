@@ -44,12 +44,19 @@ import com.android.apksig.apk.ApkFormatException;
 import com.android.apksig.apk.ApkUtils;
 import com.android.apksig.internal.apk.ApkSigningBlockUtils;
 import com.android.apksig.internal.apk.ContentDigestAlgorithm;
+import com.android.apksig.internal.apk.SignatureAlgorithm;
+import com.android.apksig.internal.apk.v2.V2SchemeConstants;
 import com.android.apksig.internal.apk.v3.V3SchemeConstants;
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion;
+import com.android.apksig.internal.apk.v4.V4SchemeSigner;
+import com.android.apksig.internal.apk.v4.V4Signature;
 import com.android.apksig.internal.util.AndroidSdkVersion;
 import com.android.apksig.internal.util.HexEncoding;
+import com.android.apksig.internal.util.Pair;
 import com.android.apksig.internal.util.Resources;
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.DataSources;
+import com.android.apksig.util.RunnablesExecutor;
 
 import org.junit.Assume;
 import org.junit.Ignore;
@@ -59,21 +66,27 @@ import org.junit.rules.TemporaryFolder;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.InvalidKeyException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.PrivateKey;
 import java.security.Provider;
 import java.security.PublicKey;
 import java.security.Security;
 import java.security.Signature;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -89,6 +102,23 @@ import java.util.stream.Stream;
 public class ApkVerifierTest {
     @Rule
     public TemporaryFolder mTemporaryFolder = new TemporaryFolder();
+
+    private Provider mAddedMlDsaProvider;
+
+    @org.junit.After
+    public void tearDownMlDsaProvider() {
+        if (mAddedMlDsaProvider != null) {
+            Security.removeProvider(mAddedMlDsaProvider.getName());
+            mAddedMlDsaProvider = null;
+        }
+    }
+
+    private void enableMlDsaForTest() {
+        if (mAddedMlDsaProvider == null) {
+            mAddedMlDsaProvider = ApkSigTestUtils.installMlDsaProviderIfNeeded();
+        }
+        assumeTrue("ML-DSA not available", ApkSigTestUtils.isMlDsaSupported());
+    }
 
     private static final String[] DSA_KEY_NAMES = {"1024", "2048", "3072"};
     private static final String[] DSA_KEY_NAMES_1024_AND_SMALLER = {"1024"};
@@ -2256,6 +2286,1935 @@ public class ApkVerifierTest {
         assertVerificationFailure(result, Issue.V4_SIG_V2_V3_DIGESTS_MISMATCH);
     }
 
+    @Test
+    public void verifyV42_originalSignerAndHybridBlock_verifiesAndWarnsOnSdk37() throws Exception {
+        File idsigFile =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                        Integer.MAX_VALUE);
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", idsigFile, null);
+
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV3Scheme());
+        assertTrue(result.isVerifiedUsingV32Scheme());
+        assertTrue(result.isVerifiedUsingV4Scheme());
+        assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+        assertFalse(result.isV4DefaultSignerPlaceholder());
+        assertEquals(1, result.getV42Entries().size());
+        assertEquals(
+                V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                result.getV42Entries().get(0).getBlockId());
+        assertVerificationWarning(result, Issue.V42_SIG_HYBRID_TARGETS_SDK_37);
+    }
+
+    @Test
+    public void verifyV42_onlyHybridBlockMinSdk37_verifiesWithPlaceholderDefaultSigner()
+            throws Exception {
+        File idsigFile =
+                generateV42IdsigFile(
+                        "v32-only-minSdk37.apk",
+                        null,
+                        null,
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                        Integer.MAX_VALUE);
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile("v32-only-minSdk37.apk", idsigFile, null);
+
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV32Scheme());
+        assertTrue(result.isVerifiedUsingV4Scheme());
+        assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+        assertTrue(result.isV4DefaultSignerPlaceholder());
+        assertTrue(result.getV4SchemeSigners().isEmpty());
+        assertEquals(1, result.getV42Entries().size());
+        assertEquals(2, result.getV42Entries().get(0).getSigners().size());
+        assertResultContainsV32Signers(
+                result,
+                FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+    }
+
+    @Test
+    public void verifyV42_v3OriginalV31RotatedV32Hybrid_verifies() throws Exception {
+        File idsigFile =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                        Integer.MAX_VALUE);
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk", idsigFile, null);
+
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV3Scheme());
+        assertTrue(result.isVerifiedUsingV31Scheme());
+        assertTrue(result.isVerifiedUsingV32Scheme());
+        assertTrue(result.isVerifiedUsingV4Scheme());
+        assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+        assertFalse(result.isV4DefaultSignerPlaceholder());
+        assertEquals(2, result.getV4SchemeSigners().size());
+        assertEquals(1, result.getV42Entries().size());
+    }
+
+    @Test
+    public void verifyV42_unusedDefaultSlotCoveredByV31AndV32_verifiesWithPlaceholder()
+            throws Exception {
+        // When minSdkVersion is 33+, the V3.1 rotated signer covers SDK 33..36 and the V3.2 hybrid
+        // signer covers SDK 37+, so the V3.0 default slot is never used on any supported SDK. A
+        // placeholder default V4 signer should therefore be accepted.
+        File baseIdsigFile =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                        Integer.MAX_VALUE);
+        File idsigFile = mTemporaryFolder.newFile();
+        try (RandomAccessFile raf = new RandomAccessFile(baseIdsigFile, "r");
+                FileOutputStream out = new FileOutputStream(idsigFile)) {
+            DataSource ds = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(ds);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.SigningInfos origInfos =
+                    V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos);
+            V4Signature.SigningInfos placeholderDefaultWithV41 =
+                    new V4Signature.SigningInfos(
+                            V4Signature.SigningInfo.placeholder(), origInfos.signingInfoBlocks);
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(ds, headerPair.getSecond());
+            V4SchemeSigner.writeTreeElided(
+                    new V4Signature(
+                            v4Sig.version,
+                            v4Sig.hashingInfo,
+                            placeholderDefaultWithV41.toByteArray()),
+                    V4ExtensionRegion.serialize(toEntryV1List(extResult.entries)),
+                    out);
+        }
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk", idsigFile, 33);
+
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV4Scheme());
+        assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+        assertTrue(result.isV4DefaultSignerPlaceholder());
+    }
+
+    @Test
+    public void verifyV42_missingExtensionEntryForV32_reportsError() throws Exception {
+        // An APK with a V3.2 hybrid block verified alongside a legacy-only V4 signature (no V4.2
+        // extension entry for 0x70e1c89f) must fail with V42_SIG_MISSING_ENTRY_FOR_SIGNER.
+        File idsigFile =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0);
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", idsigFile, null);
+
+        assertVerificationFailure(result, Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER);
+    }
+
+    @Test
+    public void verifyV42_sdkGapInExtensionEntryForV32_reportsError() throws Exception {
+        // The V3.2 block in v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk covers SDK 37..MAX_VALUE,
+        // but this V4.2 entry only covers SDK 38..MAX_VALUE, leaving SDK 37 uncovered.
+        File idsigFile =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        38,
+                        Integer.MAX_VALUE);
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", idsigFile, null);
+
+        assertVerificationFailure(result, Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER);
+    }
+
+    @Test
+    public void verifyV42_overlappingExtensionEntries_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        38);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 entry1 = (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            V4ExtensionRegion.EntryV1 entry2 =
+                    signV42Entry(
+                            apkDs.size(),
+                            V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo),
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            38,
+                            Integer.MAX_VALUE,
+                            entry1.signingInfos.get(0).apkDigest,
+                            entry1.signingInfos.get(1).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            byte[] r1 = V4ExtensionRegion.serialize(Collections.singletonList(entry1));
+            byte[] r2 = V4ExtensionRegion.serialize(Collections.singletonList(entry2));
+            int e1Len = r1.length - V4ExtensionRegion.EXTENSION_TRAILER_SIZE;
+            int e2Len = r2.length - V4ExtensionRegion.EXTENSION_TRAILER_SIZE;
+            ByteBuffer overlappingBuf =
+                    ByteBuffer.allocate(
+                                    e1Len + e2Len + V4ExtensionRegion.EXTENSION_TRAILER_SIZE)
+                            .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            overlappingBuf.put(r1, 0, e1Len);
+            overlappingBuf.put(r2, 0, e2Len);
+            overlappingBuf.putInt(e1Len + e2Len);
+            overlappingBuf.putLong(V4ExtensionRegion.EXTENSION_REGION_MAGIC);
+            byte[] overlappingRegion = overlappingBuf.array();
+            File overlappingIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(overlappingIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, overlappingRegion, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", overlappingIdsig, null);
+            assertVerificationFailure(result, Issue.V42_SIG_OVERLAPPING_ENTRIES);
+        }
+    }
+
+    @Test
+    public void verifyV42_wrongSignerCountInV32Entry_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.HashingInfo hashingInfo =
+                    V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            byte[] classicalDigest =
+                    ((V4ExtensionRegion.EntryV1) extResult.entries.get(0))
+                            .signingInfos.get(0)
+                            .apkDigest;
+            byte[] prefix =
+                    V4ExtensionRegion.buildV1PrefixBytes(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            1);
+            V4Signature.SigningInfo singleRecord =
+                    signSingleV42Record(
+                            apkDs.size(),
+                            hashingInfo,
+                            classicalDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            prefix);
+            V4ExtensionRegion.EntryV1 oneSignerEntry =
+                    new V4ExtensionRegion.EntryV1(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            Collections.singletonList(singleRecord));
+            byte[] regionBytes =
+                    V4ExtensionRegion.serialize(Collections.singletonList(oneSignerEntry));
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, regionBytes, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V42_SIG_WRONG_SIGNER_COUNT);
+        }
+    }
+
+    @Test
+    public void verifyV42_placeholderDefaultSignerWhenClassicalSlotUsed_reportsError()
+            throws Exception {
+        // v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk has minSdkVersion < 37, so SDKs 24..36 use
+        // the V3.0 classical signer; using a placeholder default V4 signer must fail.
+        File idsigFile =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        null,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                        Integer.MAX_VALUE);
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", idsigFile, null);
+
+        assertVerificationFailure(result, Issue.V42_SIG_PLACEHOLDER_DEFAULT_SIGNER_USED);
+    }
+
+    @Test
+    public void verifyV42_mismatchedClassicalCertificateInEntry_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validEntry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            // Sign the classical record with THIRD_RSA_2048 instead of SECOND_RSA_2048.
+            V4ExtensionRegion.EntryV1 mismatchedCertEntry =
+                    signV42Entry(
+                            apkDs.size(),
+                            V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo),
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            validEntry.signingInfos.get(0).apkDigest,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            byte[] regionBytes =
+                    V4ExtensionRegion.serialize(Collections.singletonList(mismatchedCertEntry));
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, regionBytes, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
+        }
+    }
+
+    @Test
+    public void verifyV42_mismatchedPerSignerDigestInEntry_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validEntry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            // Put the PQC signer's 64-byte digest into the classical signer's record.
+            V4ExtensionRegion.EntryV1 mismatchedDigestEntry =
+                    signV42Entry(
+                            apkDs.size(),
+                            V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo),
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            byte[] regionBytes =
+                    V4ExtensionRegion.serialize(Collections.singletonList(mismatchedDigestEntry));
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, regionBytes, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V4_SIG_V2_V3_DIGESTS_MISMATCH);
+        }
+    }
+
+    @Test
+    public void verifyV42_mismatchedPqcCertificateInEntry_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validEntry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            // Sign the PQC record with ML-DSA-87 instead of ML-DSA-65.
+            V4ExtensionRegion.EntryV1 mismatchedPqcEntry =
+                    signV42Entry(
+                            apkDs.size(),
+                            V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo),
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            validEntry.signingInfos.get(0).apkDigest,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            Resources.ML_DSA_87_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            byte[] regionBytes =
+                    V4ExtensionRegion.serialize(Collections.singletonList(mismatchedPqcEntry));
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, regionBytes, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
+        }
+    }
+
+    @Test
+    public void verifyV42_bothEntrySignersClassical_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validEntry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            V4ExtensionRegion.EntryV1 twoClassicalEntry =
+                    signV42Entry(
+                            apkDs.size(),
+                            V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo),
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            validEntry.signingInfos.get(0).apkDigest,
+                            validEntry.signingInfos.get(0).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
+            byte[] regionBytes =
+                    V4ExtensionRegion.serialize(Collections.singletonList(twoClassicalEntry));
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, regionBytes, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V42_SIG_HYBRID_SIGNER_ROLES_MISMATCH);
+        }
+    }
+
+    @Test
+    public void verifyV42_wrongSignerCountInV31Entry_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(
+                        getClass(), "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 v32Entry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            V4ExtensionRegion.EntryV1 twoSignerV31Entry =
+                    signV42Entry(
+                            apkDs.size(),
+                            V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo),
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                            33,
+                            36,
+                            v32Entry.signingInfos.get(0).apkDigest,
+                            v32Entry.signingInfos.get(0).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            THIRD_RSA_2048_SIGNER_RESOURCE_NAME);
+            byte[] regionBytes =
+                    V4ExtensionRegion.serialize(Arrays.asList(twoSignerV31Entry, v32Entry));
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, regionBytes, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V42_SIG_WRONG_SIGNER_COUNT);
+        }
+    }
+
+    @Test
+    public void verifyV4_corruptedLegacyDefaultSignature_reportsError() throws Exception {
+        File validIdsig =
+                generateV42IdsigFile(
+                        "original.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.SigningInfos origInfos =
+                    V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos);
+            V4Signature.SigningInfo orig = origInfos.signingInfo;
+            byte[] badSig = orig.signature.clone();
+            badSig[0] ^= (byte) 0xFF;
+            V4Signature.SigningInfo corruptedInfo =
+                    new V4Signature.SigningInfo(
+                            orig.apkDigest,
+                            orig.certificate,
+                            orig.additionalData,
+                            orig.publicKey,
+                            orig.signatureAlgorithmId,
+                            badSig);
+            V4Signature corruptedV4 =
+                    new V4Signature(
+                            v4Sig.version,
+                            v4Sig.hashingInfo,
+                            new V4Signature.SigningInfos(corruptedInfo).toByteArray());
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(corruptedV4, out);
+            }
+            ApkVerifier.Result result = verifyWithV4SignatureFile("original.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V4_SIG_DID_NOT_VERIFY);
+        }
+    }
+
+    @Test
+    public void verifyV42_bothEntrySignersPqc_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validEntry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            V4ExtensionRegion.EntryV1 twoPqcEntry =
+                    signV42Entry(
+                            apkDs.size(),
+                            V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo),
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                            Resources.ML_DSA_87_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            byte[] regionBytes =
+                    V4ExtensionRegion.serialize(Collections.singletonList(twoPqcEntry));
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, regionBytes, out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V42_SIG_HYBRID_SIGNER_ROLES_MISMATCH);
+        }
+    }
+
+    @Test
+    public void verifyV42_emptyOrTruncatedApkDigestInEntry_reportsError() throws Exception {
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.HashingInfo hashingInfo =
+                    V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validEntry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+
+            // 1. Empty apkDigest on classical record
+            V4ExtensionRegion.EntryV1 emptyDigestEntry =
+                    signV42Entry(
+                            apkDs.size(),
+                            hashingInfo,
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            new byte[0],
+                            validEntry.signingInfos.get(1).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            File emptyDigestIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(emptyDigestIdsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(Collections.singletonList(emptyDigestEntry)),
+                        out);
+            }
+            assertVerificationFailure(
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", emptyDigestIdsig, null),
+                    Issue.V4_SIG_V2_V3_DIGESTS_MISMATCH);
+
+            // 2. Truncated (16-byte) apkDigest on classical record
+            byte[] truncatedDigest =
+                    Arrays.copyOf(validEntry.signingInfos.get(0).apkDigest, 16);
+            V4ExtensionRegion.EntryV1 truncatedDigestEntry =
+                    signV42Entry(
+                            apkDs.size(),
+                            hashingInfo,
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            truncatedDigest,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            File truncatedDigestIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(truncatedDigestIdsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(
+                                Collections.singletonList(truncatedDigestEntry)),
+                        out);
+            }
+            assertVerificationFailure(
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                            truncatedDigestIdsig,
+                            null),
+                    Issue.V4_SIG_V2_V3_DIGESTS_MISMATCH);
+        }
+    }
+
+    @Test
+    public void verifyV42_v41BlockWithOnlyV30Signer_reportsError() throws Exception {
+        // v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk has V3.0 and V3.2 blocks, but NO V3.1 block.
+        // Including a V4.1 SigningInfoBlock (0x1b93ad61) in the legacy header must fail with
+        // V4_SIG_MULTIPLE_SIGNERS.
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4Signature.SigningInfos origInfos =
+                    V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos);
+            V4Signature.SigningInfoBlock extraV41Block =
+                    new V4Signature.SigningInfoBlock(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                            origInfos.signingInfo.toByteArray());
+            V4Signature v4WithUnexpectedV41 =
+                    new V4Signature(
+                            v4Sig.version,
+                            v4Sig.hashingInfo,
+                            new V4Signature.SigningInfos(
+                                            origInfos.signingInfo, extraV41Block)
+                                    .toByteArray());
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4WithUnexpectedV41,
+                        V4ExtensionRegion.serialize(toEntryV1List(extResult.entries)),
+                        out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V4_SIG_MULTIPLE_SIGNERS);
+        }
+    }
+
+    @Test
+    public void verifyV42_reversedSignerOrderInV32Entry_verifies() throws Exception {
+        // A V3.2 extension entry whose 2 records are ordered [pqc, classical] (reversed relative
+        // to the standard [classical, pqc] order) must still verify when roles and digests match.
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.HashingInfo hashingInfo =
+                    V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validEntry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            byte[] prefix =
+                    V4ExtensionRegion.buildV1PrefixBytes(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            2);
+            V4Signature.SigningInfo pqcRecord =
+                    signSingleV42Record(
+                            apkDs.size(),
+                            hashingInfo,
+                            validEntry.signingInfos.get(1).apkDigest,
+                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                            prefix);
+            V4Signature.SigningInfo classicalRecord =
+                    signSingleV42Record(
+                            apkDs.size(),
+                            hashingInfo,
+                            validEntry.signingInfos.get(0).apkDigest,
+                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                            prefix);
+            V4ExtensionRegion.EntryV1 reversedEntry =
+                    new V4ExtensionRegion.EntryV1(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            Arrays.asList(pqcRecord, classicalRecord));
+            File reversedIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(reversedIdsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(Collections.singletonList(reversedEntry)),
+                        out);
+            }
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", reversedIdsig, null);
+            assertVerified(result);
+            assertTrue(result.isVerifiedUsingV4Scheme());
+            assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+            assertEquals(1, result.getV42Entries().size());
+            assertEquals(2, result.getV42Entries().get(0).getSigners().size());
+        }
+    }
+
+    @Test
+    public void verifyV42_unusedDefaultSlotWithRealSigner_verifies() throws Exception {
+        // When minSdkVersionOverride = 33, V3.1 covers 33..36 and V3.2 covers 37..MAX_VALUE so the
+        // V3.0 default slot is unused on checked SDKs, but providing a valid real (non-placeholder)
+        // default V4 signer must still verify cleanly.
+        File idsigFile =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        V3SchemeConstants.MIN_SDK_WITH_V32_SUPPORT,
+                        Integer.MAX_VALUE);
+
+        ApkVerifier.Result result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk", idsigFile, 33);
+
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV4Scheme());
+        assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+        assertFalse(result.isV4DefaultSignerPlaceholder());
+    }
+
+    @Test
+    public void verifyV42_v31ExtensionEntryCoveringSdk38Plus_verifies() throws Exception {
+        // Sign an APK with V3.0 (FIRST_RSA_2048) + 2 V3.1 signers: R1 (SECOND_RSA_2048, 35..38) and
+        // R2 (THIRD_RSA_2048, 39..MAX_VALUE). Put R1 in the legacy V4.1 SigningInfoBlock and R2 in
+        // a 0x1b93ad61 V4.2 extension entry covering [39, MAX_VALUE].
+        File apkFile = signMultiV31Apk(35, 39);
+        File idsigFile = buildMultiV31IdsigFile(
+                apkFile,
+                FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                39,
+                Integer.MAX_VALUE);
+
+        ApkVerifier.Result result = verifyWithV4SignatureFile(apkFile, idsigFile, null);
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV3Scheme());
+        assertTrue(result.isVerifiedUsingV31Scheme());
+        assertTrue(result.isVerifiedUsingV4Scheme());
+        assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+        assertFalse(result.isV4DefaultSignerPlaceholder());
+        assertEquals(1, result.getV42Entries().size());
+        assertEquals(
+                V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                result.getV42Entries().get(0).getBlockId());
+        assertEquals(2, result.getV4SchemeSigners().size());
+        assertEquals(1, result.getV42Entries().get(0).getSigners().size());
+    }
+
+    @Test
+    public void verifyV42_secondV31SignerTargetingSdk37InExtensionEntry_reportsMissingEntryError()
+            throws Exception {
+        // Sign an APK with V3.0 (FIRST_RSA_2048) + 2 V3.1 signers: R1 (SECOND_RSA_2048, 34..35) and
+        // R2 (THIRD_RSA_2048, 36..MAX_VALUE). Even if a 0x1b93ad61 extension entry has
+        // minSdkVersion=36, 0x1b93ad61 extension entries only provide V4 coverage for SDK >= 38, so
+        // SDKs 36..37 of R2 remain uncovered and verification fails with
+        // V42_SIG_MISSING_ENTRY_FOR_SIGNER.
+        File apkFile = signMultiV31Apk(34, 36);
+        File idsigFile = buildMultiV31IdsigFile(
+                apkFile,
+                FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                36,
+                Integer.MAX_VALUE);
+
+        ApkVerifier.Result result = verifyWithV4SignatureFile(apkFile, idsigFile, null);
+        assertVerificationFailure(result, Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER);
+    }
+
+    @Test
+    public void verifyV42_wideV31ExtensionEntrySpanningTwoV31Signers_reportsSignersMismatch()
+            throws Exception {
+        // Sign an APK with V3.0 (FIRST_RSA_2048) + 2 V3.1 signers: R1 (SECOND_RSA_2048, 39..40) and
+        // R2 (THIRD_RSA_2048, 41..MAX_VALUE). A single wide 0x1b93ad61 entry [39, MAX_VALUE] signed
+        // by SECOND_RSA_2048 overlaps both R1 and R2 and fails certificate cross-checking against
+        // R2 with V4_SIG_V2_V3_SIGNERS_MISMATCH.
+        File apkFile = signMultiV31Apk(39, 41);
+        File idsigFile = buildMultiV31IdsigFile(
+                apkFile,
+                FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                null,
+                SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                39,
+                Integer.MAX_VALUE);
+
+        ApkVerifier.Result result = verifyWithV4SignatureFile(apkFile, idsigFile, null);
+        assertVerificationFailure(result, Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
+    }
+
+    @Test
+    public void verifyV42_unmatchedV31ExtensionEntry_emitsWarningAndDoesNotSetV42Verified()
+            throws Exception {
+        // An APK with only V3.0 (original.apk) whose .idsig file contains a valid default V4
+        // signature plus an unmatched 0x1b93ad61 extension entry [39, MAX_VALUE] must emit
+        // V42_SIG_UNMATCHED_ENTRY as a warning and keep isVerifiedUsingV42ExtensionRegion() false.
+        byte[] apkBytes = Resources.toByteArray(getClass(), "original.apk");
+        File apkFile = mTemporaryFolder.newFile();
+        Files.write(apkFile.toPath(), apkBytes);
+        File idsigFile = buildMultiV31IdsigFile(
+                apkFile,
+                FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                null,
+                SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                39,
+                Integer.MAX_VALUE);
+
+        ApkVerifier.Result result = verifyWithV4SignatureFile(apkFile, idsigFile, null);
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV4Scheme());
+        assertFalse(result.isVerifiedUsingV42ExtensionRegion());
+        assertVerificationWarning(result, Issue.V42_SIG_UNMATCHED_ENTRY);
+    }
+
+    @Test
+    public void verifyV42_sdk37WarningGatingSupersededV31AndDevReleaseTargeting() throws Exception {
+        enableMlDsaForTest();
+        // 1. When minSdkVersionOverride = 38, V42_SIG_HYBRID_TARGETS_SDK_37 is not emitted because
+        //    SDK 37 is outside the checked range.
+        File idsig37 =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        ApkVerifier.Result resultMin38 =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", idsig37, 38);
+        assertVerified(resultMin38);
+        for (IssueWithParams warning : resultMin38.getWarnings()) {
+            assertFalse(warning.getIssue() == Issue.V42_SIG_HYBRID_TARGETS_SDK_37);
+        }
+
+        // 2. When minSdkVersionOverride = 37 on an APK where V3.1 covers 33..36 (or 35..MAX_VALUE)
+        //    and V3.2 covers 37..MAX_VALUE, V3.1 is completely superseded by V3.2 on the checked
+        //    SDK range [37, MAX_VALUE], so a V4 signature with no V4.1 SigningInfoBlock and only
+        //    the V3.2 extension entry verifies without a false missing-entry failure.
+        File idsigSupersededV31 =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        null,
+                        null,
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        ApkVerifier.Result resultSuperseded =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        idsigSupersededV31,
+                        37);
+        assertVerified(resultSuperseded);
+        assertTrue(resultSuperseded.isVerifiedUsingV42ExtensionRegion());
+        assertTrue(resultSuperseded.isV4DefaultSignerPlaceholder());
+
+        // Also exercise v32CoveredIntervals when the V3.1 signer's own [minSdk, maxSdk] is
+        // [35, MAX_VALUE] (so v31MinSdk = 37 <= v31MaxSdk = MAX_VALUE on [37, MAX_VALUE]) and V3.2
+        // covers [37, MAX_VALUE].
+        ApkSigner.SignerConfig origSigner =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        SigningCertificateLineage lineage12 =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig v31Overlapping =
+                Resources.getDefaultSignerConfigFromResources(
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME, false, 35, lineage12);
+        SigningCertificateLineage lineage123 =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_3_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig v32Classical37 =
+                Resources.getDefaultSignerConfigFromResources(
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME, false, 37, lineage123);
+        SigningCertificateLineage.SignerConfig secondLineageConfig =
+                Resources.toLineageSignerConfig(
+                        ApkSignerTest.class, SECOND_RSA_2048_SIGNER_RESOURCE_NAME);
+        ApkSigner.SignerConfig mldsaTemp =
+                Resources.getDefaultSignerConfigFromResources(
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME, false, 37, null);
+        SigningCertificateLineage.SignerConfig mldsaLineageConfig =
+                new SigningCertificateLineage.SignerConfig.Builder(
+                                mldsaTemp.getKeyConfig(), mldsaTemp.getCertificates().get(0))
+                        .build();
+        SigningCertificateLineage pqcLineage12Mldsa =
+                lineage12.spawnDescendant(secondLineageConfig, mldsaLineageConfig);
+        ApkSigner.SignerConfig v32Pqc37 =
+                Resources.getDefaultSignerConfigFromResources(
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME, false, 37, pqcLineage12Mldsa);
+        ApkSigner.HybridSignerConfig hybrid37 =
+                new ApkSigner.HybridSignerConfig.Builder()
+                        .setClassicalSignerConfig(v32Classical37)
+                        .setPqcSignerConfig(v32Pqc37)
+                        .setMinSdkVersion(37)
+                        .build();
+        File overlappingV31Apk = mTemporaryFolder.newFile();
+        new ApkSigner.Builder(Arrays.asList(origSigner, v31Overlapping))
+                .setInputApk(
+                        DataSources.asDataSource(
+                                ByteBuffer.wrap(
+                                        Resources.toByteArray(getClass(), "original.apk"))))
+                .setOutputApk(overlappingV31Apk)
+                .setV1SigningEnabled(false)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .setV4SigningEnabled(false)
+                .setHybridSignerConfig(hybrid37)
+                .build()
+                .sign();
+        File overlappingV31Idsig = mTemporaryFolder.newFile();
+        try (RandomAccessFile apkRaf = new RandomAccessFile(overlappingV31Apk, "r")) {
+            DataSource apkDs = DataSources.asDataSource(apkRaf);
+            V4SchemeSigner.ExtensionEntryConfig hybridEntry =
+                    new V4SchemeSigner.ExtensionEntryConfig(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            Arrays.asList(
+                                    buildApkSigningBlockSignerConfig(
+                                            THIRD_RSA_2048_SIGNER_RESOURCE_NAME),
+                                    buildApkSigningBlockSignerConfig(
+                                            ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME)));
+            V4SchemeSigner.generateV4Signature(
+                    RunnablesExecutor.SINGLE_THREADED,
+                    apkDs,
+                    new V4SchemeSigner.SignerConfig(
+                            Collections.emptyList(),
+                            Collections.emptyList(),
+                            Collections.singletonList(hybridEntry)),
+                    overlappingV31Idsig,
+                    null);
+        }
+        ApkVerifier.Result overlappingSupersededResult =
+                verifyWithV4SignatureFile(overlappingV31Apk, overlappingV31Idsig, 37);
+        assertVerified(overlappingSupersededResult);
+        assertTrue(overlappingSupersededResult.isVerifiedUsingV42ExtensionRegion());
+        assertTrue(overlappingSupersededResult.isV4DefaultSignerPlaceholder());
+
+        // 3. When a V3.2 hybrid signer targets V3SchemeConstants.DEV_RELEASE (38), its encoded
+        //    minSdkVersion is 37 with SIGNER_TARGETS_DEV_RELEASE_ATTR_ID set. It must NOT emit
+        //    V42_SIG_HYBRID_TARGETS_SDK_37, and because V3.0 covers released SDK 37, a placeholder
+        //    default V4 signer must be rejected when verifying for minSdkVersionOverride = 37.
+        ApkSigner.SignerConfig originalSigner =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        SigningCertificateLineage classicalLineage =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig hybridClassical =
+                Resources.getDefaultSignerConfigFromResources(
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        false,
+                        V3SchemeConstants.DEV_RELEASE,
+                        classicalLineage);
+        SigningCertificateLineage pqcLineage =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_ML_DSA_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig hybridPqc =
+                Resources.getDefaultSignerConfigFromResources(
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        false,
+                        V3SchemeConstants.DEV_RELEASE,
+                        pqcLineage);
+        ApkSigner.HybridSignerConfig hybridDevRelease =
+                new ApkSigner.HybridSignerConfig.Builder()
+                        .setClassicalSignerConfig(hybridClassical)
+                        .setPqcSignerConfig(hybridPqc)
+                        .setMinSdkVersion(V3SchemeConstants.DEV_RELEASE)
+                        .build();
+        File devReleaseApk = mTemporaryFolder.newFile();
+        File devReleaseIdsig = new File(devReleaseApk.getCanonicalPath() + ".idsig");
+        new ApkSigner.Builder(Collections.singletonList(originalSigner))
+                .setInputApk(
+                        DataSources.asDataSource(
+                                ByteBuffer.wrap(
+                                        Resources.toByteArray(getClass(), "original.apk"))))
+                .setOutputApk(devReleaseApk)
+                .setV4SignatureOutputFile(devReleaseIdsig)
+                .setV4ErrorReportingEnabled(true)
+                .setV1SigningEnabled(false)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .setV4SigningEnabled(true)
+                .setHybridSignerConfig(hybridDevRelease)
+                .build()
+                .sign();
+        ApkVerifier.Result devResult =
+                verifyWithV4SignatureFile(devReleaseApk, devReleaseIdsig, 37);
+        assertVerified(devResult);
+        assertTrue(devResult.getV32SchemeSigner().getPqcSignerInfo().getSignerTargetsDevRelease());
+        for (IssueWithParams warning : devResult.getWarnings()) {
+            assertFalse(warning.getIssue() == Issue.V42_SIG_HYBRID_TARGETS_SDK_37);
+        }
+
+        // Replacing the default V4 signer with a placeholder on devReleaseApk when checking SDK 37
+        // must fail with V42_SIG_PLACEHOLDER_DEFAULT_SIGNER_USED because V3.0 covers released 37.
+        try (RandomAccessFile raf = new RandomAccessFile(devReleaseIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4Signature.SigningInfo placeholderDefault = V4Signature.SigningInfo.placeholder();
+            V4Signature placeholderV4 =
+                    new V4Signature(
+                            v4Sig.version,
+                            v4Sig.hashingInfo,
+                            new V4Signature.SigningInfos(placeholderDefault).toByteArray());
+            File placeholderDevIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(placeholderDevIdsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        placeholderV4,
+                        V4ExtensionRegion.serialize(toEntryV1List(extResult.entries)),
+                        out);
+            }
+            ApkVerifier.Result placeholderDevResult =
+                    verifyWithV4SignatureFile(devReleaseApk, placeholderDevIdsig, 37);
+            assertVerificationFailure(
+                    placeholderDevResult, Issue.V42_SIG_PLACEHOLDER_DEFAULT_SIGNER_USED);
+        }
+    }
+
+    @Test
+    public void verifyV42_classicalSignerWithUnsupportedOnlyExtensionRegion_verifiesWithWarning()
+            throws Exception {
+        File baseIdsig =
+                generateV42IdsigFile(
+                        "original.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0);
+        try (RandomAccessFile raf = new RandomAccessFile(baseIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            byte[] unsupportedRegion =
+                    wrapRawV42Region(
+                            buildRawV42Entry(
+                                    2,
+                                    V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                                    37,
+                                    Integer.MAX_VALUE,
+                                    new byte[] {0x01, 0x02, 0x03, 0x04}));
+            File idsigWithUnsupported = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(idsigWithUnsupported)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, unsupportedRegion, out);
+            }
+
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile("original.apk", idsigWithUnsupported, null);
+            assertVerified(result);
+            assertTrue(result.isVerifiedUsingV4Scheme());
+            assertFalse(result.isVerifiedUsingV42ExtensionRegion());
+            assertEquals(1, result.getV42Entries().size());
+            assertEquals(2, result.getV42Entries().get(0).getEntryVersion());
+            assertTrue(result.getV42Entries().get(0).getSigners().isEmpty());
+            assertVerificationWarning(result, Issue.V42_SIG_UNSUPPORTED_ENTRY_VERSION);
+        }
+    }
+
+    @Test
+    public void verifyV42_hybridCoveredOnlyByUnsupportedEntry_reportsMissingEntryAndWarning()
+            throws Exception {
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            byte[] validRegion = V4ExtensionRegion.serialize(toEntryV1List(extResult.entries));
+            // Relabel the signed v1 entry's entry_version (bytes [4..7] inside the entry framing)
+            // from 1 to 2 so it is skipped as an unsupported version and cannot cover V3.2.
+            ByteBuffer relabeled =
+                    ByteBuffer.wrap(validRegion.clone()).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+            relabeled.putInt(4, 2);
+            File relabeledIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(relabeledIdsig)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, relabeled.array(), out);
+            }
+
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile(
+                            "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk", relabeledIdsig, null);
+            assertVerificationFailure(result, Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER);
+            assertVerificationWarning(result, Issue.V42_SIG_UNSUPPORTED_ENTRY_VERSION);
+            assertFalse(result.isVerifiedUsingV42ExtensionRegion());
+            assertEquals(1, result.getV42Entries().size());
+            assertEquals(2, result.getV42Entries().get(0).getEntryVersion());
+            assertTrue(result.getV42Entries().get(0).getSigners().isEmpty());
+        }
+    }
+
+    @Test
+    public void verifyV42_overlappingUnsupportedEntries_doNotReportOverlapError() throws Exception {
+        File baseIdsig =
+                generateV42IdsigFile(
+                        "original.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0);
+        try (RandomAccessFile raf = new RandomAccessFile(baseIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            byte[] entry1 =
+                    buildRawV42Entry(
+                            2,
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            39,
+                            new byte[] {0x01});
+            byte[] entry2 =
+                    buildRawV42Entry(
+                            2,
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            38,
+                            40,
+                            new byte[] {0x02});
+            File idsigWithOverlap = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(idsigWithOverlap)) {
+                V4SchemeSigner.writeTreeElided(v4Sig, wrapRawV42Region(entry1, entry2), out);
+            }
+
+            ApkVerifier.Result result =
+                    verifyWithV4SignatureFile("original.apk", idsigWithOverlap, null);
+            assertVerified(result);
+            assertTrue(result.isVerifiedUsingV4Scheme());
+            assertFalse(result.isVerifiedUsingV42ExtensionRegion());
+            assertEquals(2, result.getV42Entries().size());
+            int unsupportedWarnings = 0;
+            for (IssueWithParams warning : result.getWarnings()) {
+                if (warning.getIssue() == Issue.V42_SIG_UNSUPPORTED_ENTRY_VERSION) {
+                    unsupportedWarnings++;
+                }
+            }
+            assertEquals(2, unsupportedWarnings);
+            for (IssueWithParams error : result.getErrors()) {
+                assertFalse(error.getIssue() == Issue.V42_SIG_OVERLAPPING_ENTRIES);
+            }
+        }
+    }
+
+    @Test
+    public void verifyV4_unusedDefaultSlotWithForeignKeyOnV30AndV31_reportsSignersMismatch()
+            throws Exception {
+        // Sign an APK with V3.0 (FIRST) + V3.1 [33, MAX] (SECOND) and V4 enabled.
+        ApkSigner.SignerConfig originalSigner =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        SigningCertificateLineage lineage2 =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig rotatedSigner =
+                Resources.getDefaultSignerConfigFromResources(
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME, false, 33, lineage2);
+        File signedApk = mTemporaryFolder.newFile();
+        File validIdsig = new File(signedApk.getCanonicalPath() + ".idsig");
+        new ApkSigner.Builder(Arrays.asList(originalSigner, rotatedSigner))
+                .setInputApk(
+                        DataSources.asDataSource(
+                                ByteBuffer.wrap(
+                                        Resources.toByteArray(getClass(), "original.apk"))))
+                .setOutputApk(signedApk)
+                .setV4SignatureOutputFile(validIdsig)
+                .setV4ErrorReportingEnabled(true)
+                .setV1SigningEnabled(false)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .setV4SigningEnabled(true)
+                .build()
+                .sign();
+
+        // With the correct default V4 signer, verifying at minSdk=33 (default slot inactive)
+        // must still succeed.
+        ApkVerifier.Result validResult = verifyWithV4SignatureFile(signedApk, validIdsig, 33);
+        assertVerified(validResult);
+        assertTrue(validResult.isVerifiedUsingV4Scheme());
+
+        // Replacing the real default V4 signer with a self-consistent foreign key must fail with
+        // V4_SIG_V2_V3_SIGNERS_MISMATCH even when minSdk=33 leaves the default slot inactive.
+        try (RandomAccessFile raf = new RandomAccessFile(validIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.HashingInfo hashingInfo =
+                    V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+            V4Signature.SigningInfos origInfos =
+                    V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos);
+            V4Signature.SigningInfo foreignDefault =
+                    signSingleV42Record(
+                            signedApk.length(),
+                            hashingInfo,
+                            new byte[32],
+                            THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                            null);
+            V4Signature foreignDefaultV4 =
+                    new V4Signature(
+                            v4Sig.version,
+                            v4Sig.hashingInfo,
+                            new V4Signature.SigningInfos(
+                                            foreignDefault, origInfos.signingInfoBlocks)
+                                    .toByteArray());
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(foreignDefaultV4, out);
+            }
+            ApkVerifier.Result badResult = verifyWithV4SignatureFile(signedApk, badIdsig, 33);
+            assertVerificationFailure(badResult, Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
+        }
+    }
+
+    @Test
+    public void verifyV42_v30AndV2ExtensionEntries_crossCheckedAgainstApkSigners()
+            throws Exception {
+        // 1. V3.0 (0xf05368c0) extension entry on a V1+V2+V3.0 APK signed by FIRST_RSA_2048.
+        byte[] origApkBytes = Resources.toByteArray(getClass(), "original.apk");
+        ApkSigner.SignerConfig v30Signer =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        File v30Apk = mTemporaryFolder.newFile();
+        File baseIdsig = new File(v30Apk.getCanonicalPath() + ".idsig");
+        new ApkSigner.Builder(Collections.singletonList(v30Signer))
+                .setInputApk(DataSources.asDataSource(ByteBuffer.wrap(origApkBytes)))
+                .setOutputApk(v30Apk)
+                .setV4SignatureOutputFile(baseIdsig)
+                .setV4ErrorReportingEnabled(true)
+                .setV1SigningEnabled(true)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .setV4SigningEnabled(true)
+                .build()
+                .sign();
+        try (RandomAccessFile raf = new RandomAccessFile(baseIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.HashingInfo hashingInfo =
+                    V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+            byte[] apkDigest =
+                    V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos)
+                            .signingInfo
+                            .apkDigest;
+            byte[] prefix =
+                    V4ExtensionRegion.buildV1PrefixBytes(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID,
+                            AndroidSdkVersion.P,
+                            Integer.MAX_VALUE,
+                            1);
+
+            V4ExtensionRegion.EntryV1 wrongKeyV30Entry =
+                    new V4ExtensionRegion.EntryV1(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID,
+                            AndroidSdkVersion.P,
+                            Integer.MAX_VALUE,
+                            Collections.singletonList(
+                                    signSingleV42Record(
+                                            v30Apk.length(),
+                                            hashingInfo,
+                                            apkDigest,
+                                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                                            prefix)));
+            File wrongKeyIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(wrongKeyIdsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(Collections.singletonList(wrongKeyV30Entry)),
+                        out);
+            }
+            ApkVerifier.Result wrongV30Result =
+                    verifyWithV4SignatureFile(v30Apk, wrongKeyIdsig, null);
+            assertVerificationFailure(wrongV30Result, Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
+
+            V4ExtensionRegion.EntryV1 validV30Entry =
+                    new V4ExtensionRegion.EntryV1(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID,
+                            AndroidSdkVersion.P,
+                            Integer.MAX_VALUE,
+                            Collections.singletonList(
+                                    signSingleV42Record(
+                                            v30Apk.length(),
+                                            hashingInfo,
+                                            apkDigest,
+                                            FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                                            prefix)));
+            File validV30Idsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(validV30Idsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(Collections.singletonList(validV30Entry)),
+                        out);
+            }
+            ApkVerifier.Result validV30Result =
+                    verifyWithV4SignatureFile(v30Apk, validV30Idsig, null);
+            assertVerified(validV30Result);
+            assertTrue(validV30Result.isVerifiedUsingV3Scheme());
+            assertTrue(validV30Result.isVerifiedUsingV42ExtensionRegion());
+            for (IssueWithParams warning : validV30Result.getWarnings()) {
+                assertFalse(warning.getIssue() == Issue.V42_SIG_UNMATCHED_ENTRY);
+            }
+        }
+
+        // 2. V2 (0x7109871a) extension entry on a V2-only APK signed by FIRST_RSA_2048.
+        ApkSigner.SignerConfig v2Signer =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        File v2OnlyApk = mTemporaryFolder.newFile();
+        File v2BaseIdsig = new File(v2OnlyApk.getCanonicalPath() + ".idsig");
+        new ApkSigner.Builder(Collections.singletonList(v2Signer))
+                .setInputApk(DataSources.asDataSource(ByteBuffer.wrap(origApkBytes)))
+                .setOutputApk(v2OnlyApk)
+                .setV4SignatureOutputFile(v2BaseIdsig)
+                .setV4ErrorReportingEnabled(true)
+                .setV1SigningEnabled(false)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(false)
+                .setV4SigningEnabled(true)
+                .build()
+                .sign();
+        try (RandomAccessFile raf = new RandomAccessFile(v2BaseIdsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.HashingInfo hashingInfo =
+                    V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+            byte[] apkDigest =
+                    V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos)
+                            .signingInfo
+                            .apkDigest;
+            byte[] prefix =
+                    V4ExtensionRegion.buildV1PrefixBytes(
+                            V2SchemeConstants.APK_SIGNATURE_SCHEME_V2_BLOCK_ID,
+                            AndroidSdkVersion.N,
+                            Integer.MAX_VALUE,
+                            1);
+
+            V4ExtensionRegion.EntryV1 wrongKeyV2Entry =
+                    new V4ExtensionRegion.EntryV1(
+                            V2SchemeConstants.APK_SIGNATURE_SCHEME_V2_BLOCK_ID,
+                            AndroidSdkVersion.N,
+                            Integer.MAX_VALUE,
+                            Collections.singletonList(
+                                    signSingleV42Record(
+                                            v2OnlyApk.length(),
+                                            hashingInfo,
+                                            apkDigest,
+                                            SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                                            prefix)));
+            File wrongKeyV2Idsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(wrongKeyV2Idsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(Collections.singletonList(wrongKeyV2Entry)),
+                        out);
+            }
+            ApkVerifier.Result wrongV2Result =
+                    verifyWithV4SignatureFile(v2OnlyApk, wrongKeyV2Idsig, AndroidSdkVersion.N);
+            assertVerificationFailure(wrongV2Result, Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
+
+            V4ExtensionRegion.EntryV1 validV2Entry =
+                    new V4ExtensionRegion.EntryV1(
+                            V2SchemeConstants.APK_SIGNATURE_SCHEME_V2_BLOCK_ID,
+                            AndroidSdkVersion.N,
+                            Integer.MAX_VALUE,
+                            Collections.singletonList(
+                                    signSingleV42Record(
+                                            v2OnlyApk.length(),
+                                            hashingInfo,
+                                            apkDigest,
+                                            FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                                            prefix)));
+            File validV2Idsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(validV2Idsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(Collections.singletonList(validV2Entry)),
+                        out);
+            }
+            ApkVerifier.Result validV2Result =
+                    verifyWithV4SignatureFile(v2OnlyApk, validV2Idsig, AndroidSdkVersion.N);
+            assertVerified(validV2Result);
+            assertTrue(validV2Result.isVerifiedUsingV42ExtensionRegion());
+        }
+    }
+
+    @Test
+    public void verifyV42_nonOverlappingWrongKeyV32EntryWarnsAndOutOfWindowNotMarkedV42Verified()
+            throws Exception {
+        enableMlDsaForTest();
+        // 1. A non-overlapping wrong-key V3.2 entry [37, 38] alongside a valid V3.2 entry
+        //    [39, MAX] on a V3.2[39, MAX] APK must warn V42_SIG_UNMATCHED_ENTRY rather than error.
+        ApkSigner.SignerConfig originalSigner =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        SigningCertificateLineage classicalLineage =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig hybridClassical =
+                Resources.getDefaultSignerConfigFromResources(
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME, false, 39, classicalLineage);
+        SigningCertificateLineage pqcLineage =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_ML_DSA_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig hybridPqc =
+                Resources.getDefaultSignerConfigFromResources(
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME, false, 39, pqcLineage);
+        ApkSigner.HybridSignerConfig hybrid39 =
+                new ApkSigner.HybridSignerConfig.Builder()
+                        .setClassicalSignerConfig(hybridClassical)
+                        .setPqcSignerConfig(hybridPqc)
+                        .setMinSdkVersion(39)
+                        .build();
+        File hybrid39Apk = mTemporaryFolder.newFile();
+        File hybrid39Idsig = new File(hybrid39Apk.getCanonicalPath() + ".idsig");
+        new ApkSigner.Builder(Collections.singletonList(originalSigner))
+                .setInputApk(
+                        DataSources.asDataSource(
+                                ByteBuffer.wrap(
+                                        Resources.toByteArray(getClass(), "original.apk"))))
+                .setOutputApk(hybrid39Apk)
+                .setV4SignatureOutputFile(hybrid39Idsig)
+                .setV4ErrorReportingEnabled(true)
+                .setV1SigningEnabled(true)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .setV4SigningEnabled(true)
+                .setHybridSignerConfig(hybrid39)
+                .build()
+                .sign();
+        try (RandomAccessFile raf = new RandomAccessFile(hybrid39Idsig, "r")) {
+            DataSource idsigDs = DataSources.asDataSource(raf);
+            Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+            V4Signature v4Sig = headerPair.getFirst();
+            V4Signature.HashingInfo hashingInfo =
+                    V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+            V4ExtensionRegion.ParseResult extResult =
+                    V4ExtensionRegion.parse(idsigDs, headerPair.getSecond());
+            V4ExtensionRegion.EntryV1 validV32Entry =
+                    (V4ExtensionRegion.EntryV1) extResult.entries.get(0);
+            V4ExtensionRegion.EntryV1 nonOverlappingWrongKey =
+                    signV42Entry(
+                            hybrid39Apk.length(),
+                            hashingInfo,
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            38,
+                            validV32Entry.signingInfos.get(0).apkDigest,
+                            validV32Entry.signingInfos.get(1).apkDigest,
+                            THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                            Resources.ML_DSA_87_CONSCRYPT_SIGNER_RESOURCE_NAME);
+            File combinedIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(combinedIdsig)) {
+                V4SchemeSigner.writeTreeElided(
+                        v4Sig,
+                        V4ExtensionRegion.serialize(
+                                Arrays.asList(nonOverlappingWrongKey, validV32Entry)),
+                        out);
+            }
+            ApkVerifier.Result result = verifyWithV4SignatureFile(hybrid39Apk, combinedIdsig, null);
+            assertVerified(result);
+            assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+            assertVerificationWarning(result, Issue.V42_SIG_UNMATCHED_ENTRY);
+        }
+
+        // 2. When verifying with maxSdkVersion=37, an entry only applies on SDK >= 38 (outside the
+        //    checked window), so isVerifiedUsingV42ExtensionRegion() must remain false.
+        byte[] apkBytes =
+                Resources.toByteArray(getClass(), "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk");
+        File validIdsig =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_2-mldsa-tgt-36-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        ApkVerifier.Result max37Result =
+                new ApkVerifier.Builder(DataSources.asDataSource(ByteBuffer.wrap(apkBytes)))
+                        .setV4SignatureFile(validIdsig)
+                        .setMaxCheckedPlatformVersion(AndroidSdkVersion.C)
+                        .build()
+                        .verify();
+        assertVerified(max37Result);
+        assertTrue(max37Result.isVerifiedUsingV4Scheme());
+        assertFalse(max37Result.isVerifiedUsingV42ExtensionRegion());
+    }
+
+    @Test
+    public void verifyV42_v31GapIssueSelection_distinguishesMissingV41FromMissingExtensionEntry()
+            throws Exception {
+        enableMlDsaForTest();
+        // 1. V3.1 [33, 36] + V3.2 [37, MAX] with V3.2 extension entry present but NO V4.1 block:
+        //    the uncovered gap starts at SDK 33 (<= 37) with no V4.1 block, so verification must
+        //    fail with V41_SIG_NEEDS_TWO_SIGNERS (with zero format args).
+        File idsigWithoutV41 =
+                generateV42IdsigFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME,
+                        ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+        ApkVerifier.Result missingV41Result =
+                verifyWithV4SignatureFile(
+                        "v32-rsa-2048_3-mldsa-v31-rsa-2048_2-v3-rsa-2048.apk",
+                        idsigWithoutV41,
+                        null);
+        assertVerificationFailure(missingV41Result, Issue.V41_SIG_NEEDS_TWO_SIGNERS);
+        for (IssueWithParams error : missingV41Result.getErrors()) {
+            if (error.getIssue() == Issue.V41_SIG_NEEDS_TWO_SIGNERS) {
+                assertEquals(0, error.getParams().length);
+            }
+        }
+
+        // 2. Multi-V3.1 (R1 [34, 38] covered by V4.1, R2 [39, MAX] uncovered) with NO V4.2
+        //    extension entries: must fail with V42_SIG_MISSING_ENTRY_FOR_SIGNER rather than
+        //    V41_SIG_NEEDS_TWO_SIGNERS.
+        File multiV31Apk = signMultiV31Apk(34, 39);
+        File idsigV41Only = mTemporaryFolder.newFile();
+        try (RandomAccessFile apkRaf = new RandomAccessFile(multiV31Apk, "r")) {
+            DataSource apkDs = DataSources.asDataSource(apkRaf);
+            V4SchemeSigner.SignerConfig baseConfig =
+                    new V4SchemeSigner.SignerConfig(
+                            Collections.singletonList(
+                                    buildApkSigningBlockSignerConfig(
+                                            FIRST_RSA_2048_SIGNER_RESOURCE_NAME)),
+                            Collections.emptyList(),
+                            Collections.emptyList());
+            File baseIdsig = mTemporaryFolder.newFile();
+            V4SchemeSigner.generateV4Signature(
+                    RunnablesExecutor.SINGLE_THREADED, apkDs, baseConfig, baseIdsig, null);
+            try (RandomAccessFile idsigRaf = new RandomAccessFile(baseIdsig, "r")) {
+                DataSource idsigDs = DataSources.asDataSource(idsigRaf);
+                V4Signature v4Sig = V4Signature.readFrom(idsigDs).getFirst();
+                V4Signature.HashingInfo hashingInfo =
+                        V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+                V4Signature.SigningInfos origInfos =
+                        V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos);
+                V4Signature.SigningInfo v41Si =
+                        signSingleV42Record(
+                                apkDs.size(),
+                                hashingInfo,
+                                origInfos.signingInfo.apkDigest,
+                                SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                                null);
+                V4Signature.SigningInfoBlock v41Block =
+                        new V4Signature.SigningInfoBlock(
+                                V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                                v41Si.toByteArray());
+                V4Signature v41Only =
+                        new V4Signature(
+                                v4Sig.version,
+                                v4Sig.hashingInfo,
+                                new V4Signature.SigningInfos(origInfos.signingInfo, v41Block)
+                                        .toByteArray());
+                try (FileOutputStream out = new FileOutputStream(idsigV41Only)) {
+                    V4SchemeSigner.writeTreeElided(v41Only, out);
+                }
+            }
+        }
+        ApkVerifier.Result missingExtResult =
+                verifyWithV4SignatureFile(multiV31Apk, idsigV41Only, null);
+        assertVerificationFailure(missingExtResult, Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER);
+    }
+
+    @Test
+    public void verifyV42_devReleaseV31WithExtensionEntry_verifiesWithoutFalseSdk37Gap()
+            throws Exception {
+        // Sign an APK with V3.0 (FIRST) + V3.1 targeting DEV_RELEASE (SECOND, encoded minSdk=37
+        // with SIGNER_TARGETS_DEV_RELEASE_ATTR_ID). A hand-built idsig with default V4 (FIRST) and
+        // a 0x1b93ad61 extension entry [37, MAX] (no V4.1 block) must verify without a false
+        // V42_SIG_MISSING_ENTRY_FOR_SIGNER for [37, 37].
+        ApkSigner.SignerConfig originalSigner =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        SigningCertificateLineage lineage2 =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig devV31Signer =
+                Resources.getDefaultSignerConfigFromResources(
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        false,
+                        V3SchemeConstants.DEV_RELEASE,
+                        lineage2);
+        File devV31Apk = mTemporaryFolder.newFile();
+        new ApkSigner.Builder(Arrays.asList(originalSigner, devV31Signer))
+                .setInputApk(
+                        DataSources.asDataSource(
+                                ByteBuffer.wrap(
+                                        Resources.toByteArray(getClass(), "original.apk"))))
+                .setOutputApk(devV31Apk)
+                .setV1SigningEnabled(true)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .setV4SigningEnabled(false)
+                .build()
+                .sign();
+        File idsigFile =
+                buildMultiV31IdsigFile(
+                        devV31Apk,
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        37,
+                        Integer.MAX_VALUE);
+
+        ApkVerifier.Result result = verifyWithV4SignatureFile(devV31Apk, idsigFile, null);
+        assertVerified(result);
+        assertTrue(result.isVerifiedUsingV31Scheme());
+        assertEquals(37, result.getV31SchemeSigners().get(0).getMinSdkVersion());
+        assertTrue(result.getV31SchemeSigners().get(0).getSignerTargetsDevRelease());
+        assertTrue(result.isVerifiedUsingV42ExtensionRegion());
+    }
+
+    @Test
+    public void verifyV42_devReleaseV31EncodedMin38_enforcesCoverageAtSdk38() throws Exception {
+        // Build an APK with V3.0 (FIRST, 28..MAX) + V3.1 targeting a dev release with encoded
+        // minSdkVersion=38 (SECOND, 38..MAX, SIGNER_TARGETS_DEV_RELEASE_ATTR_ID set).
+        // Because pre-bump dev devices at SDK_INT == 38 select V3.1 and read V4.2 entries,
+        // coverage must start at 38 (not 39).
+        SigningCertificateLineage lineage2 =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_2_SIGNERS_RESOURCE_NAME);
+        byte[] rawApkBytes = Resources.toByteArray(ApkSignerTest.class, "original.apk");
+        DataSource rawApk = DataSources.asDataSource(ByteBuffer.wrap(rawApkBytes));
+        ApkUtils.ZipSections zipSections = ApkUtils.findZipSections(rawApk);
+        DataSource beforeCentralDir =
+                rawApk.slice(0, zipSections.getZipCentralDirectoryOffset());
+        DataSource centralDir =
+                rawApk.slice(
+                        zipSections.getZipCentralDirectoryOffset(),
+                        zipSections.getZipCentralDirectorySizeBytes());
+        ByteBuffer eocdBuf =
+                rawApk.getByteBuffer(
+                        zipSections.getZipEndOfCentralDirectoryOffset(),
+                        (int)
+                                (rawApk.size()
+                                        - zipSections.getZipEndOfCentralDirectoryOffset()));
+
+        ApkSigningBlockUtils.SignerConfig v30Sc =
+                buildApkSigningBlockSignerConfig(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        v30Sc.minSdkVersion = AndroidSdkVersion.P;
+        v30Sc.maxSdkVersion = Integer.MAX_VALUE;
+        ApkSigningBlockUtils.SignerConfig v31Sc =
+                buildApkSigningBlockSignerConfig(SECOND_RSA_2048_SIGNER_RESOURCE_NAME);
+        v31Sc.minSdkVersion = 38;
+        v31Sc.maxSdkVersion = Integer.MAX_VALUE;
+        v31Sc.signerTargetsDevRelease = true;
+        v31Sc.signingCertificateLineage = lineage2;
+
+        ApkSigningBlockUtils.SigningSchemeBlockAndDigests v31Block =
+                new com.android.apksig.internal.apk.v3.V3SchemeSigner.Builder(
+                                beforeCentralDir,
+                                centralDir,
+                                DataSources.asDataSource(eocdBuf.slice()),
+                                Collections.singletonList(v31Sc))
+                        .setBlockId(V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID)
+                        .build()
+                        .generateApkSignatureSchemeV3BlockAndDigests();
+        // Omit setMinSdkVersionForV31(38) because V3SchemeSigner.Builder maps DEV_RELEASE (38)
+        // to PROD_RELEASE (37); V3SchemeVerifier only warns when the stripping attribute is absent.
+        ApkSigningBlockUtils.SigningSchemeBlockAndDigests v30Block =
+                new com.android.apksig.internal.apk.v3.V3SchemeSigner.Builder(
+                                beforeCentralDir,
+                                centralDir,
+                                DataSources.asDataSource(eocdBuf.slice()),
+                                Collections.singletonList(v30Sc))
+                        .setBlockId(V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID)
+                        .build()
+                        .generateApkSignatureSchemeV3BlockAndDigests();
+        byte[] apkSigningBlock =
+                ApkSigningBlockUtils.generateApkSigningBlock(
+                        Arrays.asList(v30Block.signingSchemeBlock, v31Block.signingSchemeBlock));
+        ByteBuffer updatedEocd = eocdBuf.duplicate();
+        updatedEocd.order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        com.android.apksig.internal.zip.ZipUtils.setZipEocdCentralDirectoryOffset(
+                updatedEocd, zipSections.getZipCentralDirectoryOffset() + apkSigningBlock.length);
+        File dev38Apk = mTemporaryFolder.newFile();
+        try (FileOutputStream out = new FileOutputStream(dev38Apk)) {
+            beforeCentralDir.feed(
+                    0, beforeCentralDir.size(), com.android.apksig.util.DataSinks.asDataSink(out));
+            out.write(apkSigningBlock);
+            centralDir.feed(
+                    0, centralDir.size(), com.android.apksig.util.DataSinks.asDataSink(out));
+            byte[] eocdBytes = new byte[updatedEocd.remaining()];
+            updatedEocd.get(eocdBytes);
+            out.write(eocdBytes);
+        }
+
+        // 1. Entry [39, MAX] leaves SDK 38 uncovered and must fail with [38, 38].
+        File gapIdsig =
+                buildMultiV31IdsigFile(
+                        dev38Apk,
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        39,
+                        Integer.MAX_VALUE);
+        ApkVerifier.Result gapResult =
+                verifyWithV4SignatureFile(dev38Apk, gapIdsig, AndroidSdkVersion.P);
+        assertVerificationFailure(gapResult, Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER);
+        boolean foundSdk38Gap = false;
+        for (IssueWithParams error : gapResult.getErrors()) {
+            if (error.getIssue() == Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER) {
+                Object[] params = error.getParams();
+                if (params.length == 3
+                        && Integer.valueOf(V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID)
+                                .equals(params[0])
+                        && Integer.valueOf(38).equals(params[1])
+                        && Integer.valueOf(38).equals(params[2])) {
+                    foundSdk38Gap = true;
+                }
+            }
+        }
+        assertTrue(
+                "Expected V42_SIG_MISSING_ENTRY_FOR_SIGNER for [38, 38], got: "
+                        + gapResult.getErrors(),
+                foundSdk38Gap);
+
+        // 2. Entry [38, MAX] covers SDK 38+ and must verify cleanly.
+        File validIdsig =
+                buildMultiV31IdsigFile(
+                        dev38Apk,
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
+                        38,
+                        Integer.MAX_VALUE);
+        ApkVerifier.Result validResult =
+                verifyWithV4SignatureFile(dev38Apk, validIdsig, AndroidSdkVersion.P);
+        assertVerified(validResult);
+        assertTrue(validResult.isVerifiedUsingV31Scheme());
+        assertEquals(38, validResult.getV31SchemeSigners().get(0).getMinSdkVersion());
+        assertTrue(validResult.getV31SchemeSigners().get(0).getSignerTargetsDevRelease());
+        assertTrue(validResult.isVerifiedUsingV42ExtensionRegion());
+    }
+
+    @Test
+    public void verifyV4_pqcInLegacyDefaultSlot_failsApkVerifierAndIncludesDiagnostics()
+            throws Exception {
+        File baseIdsig =
+                generateV42IdsigFile(
+                        "original.apk",
+                        FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                        null,
+                        null,
+                        null,
+                        0,
+                        0);
+        try (RandomAccessFile raf = new RandomAccessFile(baseIdsig, "r")) {
+            V4Signature origSig = V4Signature.readFrom(DataSources.asDataSource(raf)).getFirst();
+            V4Signature.SigningInfo mlDsaLegacyStub =
+                    new V4Signature.SigningInfo(
+                            new byte[32],
+                            new byte[] {0x01},
+                            new byte[0],
+                            new byte[] {0x01},
+                            SignatureAlgorithm.ML_DSA.getId(),
+                            new byte[] {0x01});
+            V4Signature badSig =
+                    new V4Signature(
+                            origSig.version,
+                            origSig.hashingInfo,
+                            new V4Signature.SigningInfos(mlDsaLegacyStub).toByteArray());
+            File badIdsig = mTemporaryFolder.newFile();
+            try (FileOutputStream out = new FileOutputStream(badIdsig)) {
+                V4SchemeSigner.writeTreeElided(badSig, out);
+            }
+            ApkVerifier.Result result = verifyWithV4SignatureFile("original.apk", badIdsig, null);
+            assertVerificationFailure(result, Issue.V4_SIG_PQC_IN_LEGACY_SLOT);
+            try {
+                assertVerified(result);
+                fail("Expected AssertionError from assertVerified");
+            } catch (AssertionError expected) {
+                assertTrue(
+                        "Expected per-signer V4 diagnostic in failure message, got: "
+                                + expected.getMessage(),
+                        expected.getMessage().contains("APK Signature Scheme v4 signer #1:")
+                                && expected.getMessage().contains("V4_SIG_PQC_IN_LEGACY_SLOT"));
+            }
+        }
+    }
+
     @Test(expected = IOException.class)
     public void verify_largeFileSize_doesNotFailWithOOMError() throws Exception {
         // TODO(b/319479290) make the test run with a specific max heap size
@@ -2505,6 +4464,306 @@ public class ApkVerifierTest {
         return builder.build().verify();
     }
 
+    private ApkVerifier.Result verifyWithV4SignatureFile(
+            String apkFilenameInResources,
+            File v4SignatureFile,
+            Integer minSdkVersionOverride)
+            throws IOException, ApkFormatException, NoSuchAlgorithmException {
+        byte[] apkBytes = Resources.toByteArray(getClass(), apkFilenameInResources);
+        ApkVerifier.Builder builder =
+                new ApkVerifier.Builder(DataSources.asDataSource(ByteBuffer.wrap(apkBytes)))
+                        .setV4SignatureFile(v4SignatureFile);
+        if (minSdkVersionOverride != null) {
+            builder.setMinCheckedPlatformVersion(minSdkVersionOverride);
+        }
+        return builder.build().verify();
+    }
+
+    private ApkVerifier.Result verifyWithV4SignatureFile(
+            File apkFile, File v4SignatureFile, Integer minSdkVersionOverride)
+            throws IOException, ApkFormatException, NoSuchAlgorithmException {
+        ApkVerifier.Builder builder =
+                new ApkVerifier.Builder(apkFile).setV4SignatureFile(v4SignatureFile);
+        if (minSdkVersionOverride != null) {
+            builder.setMinCheckedPlatformVersion(minSdkVersionOverride);
+        }
+        return builder.build().verify();
+    }
+
+    private File signMultiV31Apk(int r1MinSdk, int r2MinSdk) throws Exception {
+        ApkSigner.SignerConfig originalSigner =
+                Resources.getDefaultSignerConfigFromResources(FIRST_RSA_2048_SIGNER_RESOURCE_NAME);
+        SigningCertificateLineage lineage2 =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_2_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig r1Signer =
+                Resources.getDefaultSignerConfigFromResources(
+                        SECOND_RSA_2048_SIGNER_RESOURCE_NAME, false, r1MinSdk, lineage2);
+        SigningCertificateLineage lineage3 =
+                Resources.toSigningCertificateLineage(
+                        ApkSignerTest.class, Resources.LINEAGE_RSA_2048_3_SIGNERS_RESOURCE_NAME);
+        ApkSigner.SignerConfig r2Signer =
+                Resources.getDefaultSignerConfigFromResources(
+                        THIRD_RSA_2048_SIGNER_RESOURCE_NAME, false, r2MinSdk, lineage3);
+        File signedApk = mTemporaryFolder.newFile();
+        new ApkSigner.Builder(Arrays.asList(originalSigner, r1Signer, r2Signer))
+                .setInputApk(
+                        DataSources.asDataSource(
+                                ByteBuffer.wrap(
+                                        Resources.toByteArray(getClass(), "original.apk"))))
+                .setOutputApk(signedApk)
+                .setV1SigningEnabled(true)
+                .setV2SigningEnabled(true)
+                .setV3SigningEnabled(true)
+                .setV4SigningEnabled(false)
+                .build()
+                .sign();
+        return signedApk;
+    }
+
+    private File buildMultiV31IdsigFile(
+            File apkFile,
+            String defaultSignerResource,
+            String v41SignerResource,
+            String extV31SignerResource,
+            int extMinSdk,
+            int extMaxSdk)
+            throws Exception {
+        try (RandomAccessFile apkRaf = new RandomAccessFile(apkFile, "r")) {
+            DataSource apkDs = DataSources.asDataSource(apkRaf);
+            List<ApkSigningBlockUtils.SignerConfig> v4Configs =
+                    defaultSignerResource != null
+                            ? Collections.singletonList(
+                                    buildApkSigningBlockSignerConfig(defaultSignerResource))
+                            : Collections.emptyList();
+            // Pass empty v41Configs to generateV4Signature and construct the V4.1 SigningInfoBlock
+            // directly when v41SignerResource != null so multi-signer V3.1 verifier tests are
+            // self-contained.
+            V4SchemeSigner.SignerConfig baseConfig =
+                    new V4SchemeSigner.SignerConfig(
+                            v4Configs, Collections.emptyList(), Collections.emptyList());
+            File baseIdsig = mTemporaryFolder.newFile();
+            V4SchemeSigner.generateV4Signature(
+                    RunnablesExecutor.SINGLE_THREADED, apkDs, baseConfig, baseIdsig, null);
+
+            try (RandomAccessFile idsigRaf = new RandomAccessFile(baseIdsig, "r")) {
+                DataSource idsigDs = DataSources.asDataSource(idsigRaf);
+                Pair<V4Signature, Long> headerPair = V4Signature.readFrom(idsigDs);
+                V4Signature v4Sig = headerPair.getFirst();
+                V4Signature.HashingInfo hashingInfo =
+                        V4Signature.HashingInfo.fromByteArray(v4Sig.hashingInfo);
+                V4Signature.SigningInfos origInfos =
+                        V4Signature.SigningInfos.fromByteArray(v4Sig.signingInfos);
+                byte[] apkDigest = origInfos.signingInfo.apkDigest;
+                if (v41SignerResource != null) {
+                    V4Signature.SigningInfo v41Si =
+                            signSingleV42Record(
+                                    apkDs.size(), hashingInfo, apkDigest, v41SignerResource, null);
+                    V4Signature.SigningInfoBlock v41Block =
+                            new V4Signature.SigningInfoBlock(
+                                    V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                                    v41Si.toByteArray());
+                    v4Sig =
+                            new V4Signature(
+                                    v4Sig.version,
+                                    v4Sig.hashingInfo,
+                                    new V4Signature.SigningInfos(origInfos.signingInfo, v41Block)
+                                            .toByteArray());
+                }
+                byte[] prefix =
+                        V4ExtensionRegion.buildV1PrefixBytes(
+                                V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                                extMinSdk,
+                                extMaxSdk,
+                                1);
+                V4Signature.SigningInfo extRecord =
+                        signSingleV42Record(
+                                apkDs.size(),
+                                hashingInfo,
+                                apkDigest,
+                                extV31SignerResource,
+                                prefix);
+                V4ExtensionRegion.EntryV1 v31Entry =
+                        new V4ExtensionRegion.EntryV1(
+                                V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                                extMinSdk,
+                                extMaxSdk,
+                                Collections.singletonList(extRecord));
+                File outIdsig = mTemporaryFolder.newFile();
+                try (FileOutputStream out = new FileOutputStream(outIdsig)) {
+                    V4SchemeSigner.writeTreeElided(
+                            v4Sig,
+                            V4ExtensionRegion.serialize(Collections.singletonList(v31Entry)),
+                            out);
+                }
+                return outIdsig;
+            }
+        }
+    }
+
+    private File generateV42IdsigFile(
+            String apkResourceName,
+            String defaultSignerResource,
+            String v41SignerResource,
+            String hybridClassicalResource,
+            String hybridPqcResource,
+            int hybridMinSdk,
+            int hybridMaxSdk)
+            throws Exception {
+        if (apkResourceName.startsWith("v32-")
+                || (hybridClassicalResource != null && hybridClassicalResource.startsWith("mldsa"))
+                || (hybridPqcResource != null && hybridPqcResource.startsWith("mldsa"))) {
+            enableMlDsaForTest();
+        }
+        byte[] apkBytes = Resources.toByteArray(getClass(), apkResourceName);
+        DataSource apkDs = DataSources.asDataSource(ByteBuffer.wrap(apkBytes));
+        List<ApkSigningBlockUtils.SignerConfig> v4Configs =
+                defaultSignerResource != null
+                        ? Collections.singletonList(
+                                buildApkSigningBlockSignerConfig(defaultSignerResource))
+                        : Collections.emptyList();
+        List<ApkSigningBlockUtils.SignerConfig> v41Configs =
+                v41SignerResource != null
+                        ? Collections.singletonList(
+                                buildApkSigningBlockSignerConfig(v41SignerResource))
+                        : Collections.emptyList();
+        List<V4SchemeSigner.ExtensionEntryConfig> extEntries = new ArrayList<>();
+        if (hybridClassicalResource != null && hybridPqcResource != null) {
+            extEntries.add(
+                    new V4SchemeSigner.ExtensionEntryConfig(
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            hybridMinSdk,
+                            hybridMaxSdk,
+                            Arrays.asList(
+                                    buildApkSigningBlockSignerConfig(hybridClassicalResource),
+                                    buildApkSigningBlockSignerConfig(hybridPqcResource))));
+        }
+        V4SchemeSigner.SignerConfig signerConfig =
+                new V4SchemeSigner.SignerConfig(v4Configs, v41Configs, extEntries);
+        File idsigFile = mTemporaryFolder.newFile();
+        V4SchemeSigner.generateV4Signature(
+                RunnablesExecutor.SINGLE_THREADED, apkDs, signerConfig, idsigFile, null);
+        return idsigFile;
+    }
+
+    private static ApkSigningBlockUtils.SignerConfig buildApkSigningBlockSignerConfig(
+            String resourcePrefix) throws Exception {
+        PrivateKey privateKey =
+                Resources.toPrivateKey(ApkSignerTest.class, resourcePrefix + ".pk8");
+        List<X509Certificate> certs =
+                Resources.toCertificateChain(ApkSignerTest.class, resourcePrefix + ".x509.pem");
+        ApkSigningBlockUtils.SignerConfig config = new ApkSigningBlockUtils.SignerConfig();
+        config.keyConfig = new KeyConfig.Jca(privateKey);
+        config.certificates = certs;
+        if (resourcePrefix.startsWith("mldsa")) {
+            config.signatureAlgorithms =
+                    Collections.singletonList(SignatureAlgorithm.ML_DSA);
+        } else {
+            config.signatureAlgorithms =
+                    Collections.singletonList(SignatureAlgorithm.RSA_PKCS1_V1_5_WITH_SHA256);
+        }
+        return config;
+    }
+
+    private static List<V4ExtensionRegion.EntryV1> toEntryV1List(
+            List<V4ExtensionRegion.Entry> entries) {
+        List<V4ExtensionRegion.EntryV1> v1Entries = new ArrayList<>(entries.size());
+        for (V4ExtensionRegion.Entry entry : entries) {
+            v1Entries.add((V4ExtensionRegion.EntryV1) entry);
+        }
+        return v1Entries;
+    }
+
+    private static byte[] buildRawV42Entry(
+            int entryVersion, int blockId, int minSdkVersion, int maxSdkVersion, byte[] body) {
+        int payloadLen = 16 + body.length;
+        ByteBuffer buf =
+                ByteBuffer.allocate(4 + payloadLen).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        buf.putInt(payloadLen);
+        buf.putInt(entryVersion);
+        buf.putInt(blockId);
+        buf.putInt(minSdkVersion);
+        buf.putInt(maxSdkVersion);
+        buf.put(body);
+        return buf.array();
+    }
+
+    private static byte[] wrapRawV42Region(byte[]... rawEntries) {
+        int entriesLen = 0;
+        for (byte[] entry : rawEntries) {
+            entriesLen += entry.length;
+        }
+        ByteBuffer buf =
+                ByteBuffer.allocate(entriesLen + V4ExtensionRegion.EXTENSION_TRAILER_SIZE)
+                        .order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        for (byte[] entry : rawEntries) {
+            buf.put(entry);
+        }
+        buf.putInt(entriesLen);
+        buf.putLong(V4ExtensionRegion.EXTENSION_REGION_MAGIC);
+        return buf.array();
+    }
+
+    private static V4ExtensionRegion.EntryV1 signV42Entry(
+            long fileSize,
+            V4Signature.HashingInfo hashingInfo,
+            int blockId,
+            int minSdkVersion,
+            int maxSdkVersion,
+            byte[] classicalDigest,
+            byte[] pqcDigest,
+            String classicalResource,
+            String pqcResource)
+            throws Exception {
+        byte[] prefix =
+                V4ExtensionRegion.buildV1PrefixBytes(
+                        blockId,
+                        minSdkVersion,
+                        maxSdkVersion,
+                        2);
+        V4Signature.SigningInfo classicalRecord =
+                signSingleV42Record(
+                        fileSize, hashingInfo, classicalDigest, classicalResource, prefix);
+        V4Signature.SigningInfo pqcRecord =
+                signSingleV42Record(fileSize, hashingInfo, pqcDigest, pqcResource, prefix);
+        return new V4ExtensionRegion.EntryV1(
+                blockId,
+                minSdkVersion,
+                maxSdkVersion,
+                Arrays.asList(classicalRecord, pqcRecord));
+    }
+
+    private static V4Signature.SigningInfo signSingleV42Record(
+            long fileSize,
+            V4Signature.HashingInfo hashingInfo,
+            byte[] apkDigest,
+            String resourcePrefix,
+            byte[] entryPrefix)
+            throws Exception {
+        ApkSigningBlockUtils.SignerConfig signerConfig =
+                buildApkSigningBlockSignerConfig(resourcePrefix);
+        X509Certificate cert = signerConfig.certificates.get(0);
+        byte[] encodedCert = cert.getEncoded();
+        byte[] encodedPubKey = ApkSigningBlockUtils.encodePublicKey(cert.getPublicKey());
+        V4Signature.SigningInfo unsignedInfo =
+                new V4Signature.SigningInfo(
+                        apkDigest, encodedCert, new byte[0], encodedPubKey, -1, null);
+        byte[] signedData =
+                entryPrefix != null
+                        ? V4Signature.getSignedDataV42(
+                                fileSize, hashingInfo, unsignedInfo, entryPrefix)
+                        : V4Signature.getSignedData(fileSize, hashingInfo, unsignedInfo);
+        List<Pair<Integer, byte[]>> signatures =
+                ApkSigningBlockUtils.generateSignaturesOverData(signerConfig, signedData);
+        return new V4Signature.SigningInfo(
+                apkDigest,
+                encodedCert,
+                new byte[0],
+                encodedPubKey,
+                signatures.get(0).getFirst(),
+                signatures.get(0).getSecond());
+    }
+
     private ApkVerifier.Result verifySourceStamp(String apkFilenameInResources) throws Exception {
         return verifySourceStamp(apkFilenameInResources, null, null, null);
     }
@@ -2641,6 +4900,60 @@ public class ApkVerifierTest {
                         .append(signerName)
                         .append(": ")
                         .append(issue);
+            }
+        }
+        ApkVerifier.Result.V32SchemeSignerInfo v32Signer = result.getV32SchemeSigner();
+        if (v32Signer != null) {
+            for (ApkVerifier.Result.V3SchemeSignerInfo signer :
+                    Arrays.asList(
+                            v32Signer.getClassicalSignerInfo(), v32Signer.getPqcSignerInfo())) {
+                if (signer == null) {
+                    continue;
+                }
+                for (IssueWithParams issue :
+                        (verifyError ? signer.getErrors() : signer.getWarnings())) {
+                    if (expectedIssuesList.contains(issue.getIssue())) {
+                        return;
+                    }
+                    if (msg.length() > 0) {
+                        msg.append('\n');
+                    }
+                    msg.append("APK Signature Scheme v3.2 signer: ").append(issue);
+                }
+            }
+        }
+        for (ApkVerifier.Result.V4SchemeSignerInfo signer : result.getV4SchemeSigners()) {
+            String signerName = "signer #" + (signer.getIndex() + 1);
+            for (IssueWithParams issue : (verifyError ? signer.getErrors()
+                    : signer.getWarnings())) {
+                if (expectedIssuesList.contains(issue.getIssue())) {
+                    return;
+                }
+                if (msg.length() > 0) {
+                    msg.append('\n');
+                }
+                msg.append("APK Signature Scheme v4 signer ")
+                        .append(signerName)
+                        .append(": ")
+                        .append(issue);
+            }
+        }
+        for (ApkVerifier.Result.V42EntryInfo entry : result.getV42Entries()) {
+            for (ApkVerifier.Result.V4SchemeSignerInfo signer : entry.getSigners()) {
+                String signerName = "signer #" + (signer.getIndex() + 1);
+                for (IssueWithParams issue : (verifyError ? signer.getErrors()
+                        : signer.getWarnings())) {
+                    if (expectedIssuesList.contains(issue.getIssue())) {
+                        return;
+                    }
+                    if (msg.length() > 0) {
+                        msg.append('\n');
+                    }
+                    msg.append("APK Signature Scheme v4.2 signer ")
+                            .append(signerName)
+                            .append(": ")
+                            .append(issue);
+                }
             }
         }
         if ((expectedIssuesList.isEmpty() || expectedIssues[0] == null) && msg.length() == 0) {
