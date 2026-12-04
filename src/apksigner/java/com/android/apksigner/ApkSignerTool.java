@@ -53,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Command-line tool for signing APKs and for checking whether an APK's signature are expected to
@@ -134,7 +135,7 @@ public class ApkSignerTool {
     }
     // END-AOSP
 
-    private static void sign(String[] params) throws Exception {
+    static void sign(String[] params) throws Exception {
         if (params.length == 0) {
             printUsage(HELP_PAGE_SIGN);
             return;
@@ -518,6 +519,9 @@ public class ApkSignerTool {
                     tmpOutputApk.toPath(), outputApk.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
 
+        for (String warning : apkSigner.getWarnings()) {
+            System.out.println("WARNING: " + warning);
+        }
         if (verbose) {
             System.out.println("Signed");
         }
@@ -573,9 +577,16 @@ public class ApkSignerTool {
     }
 
     private static void verify(String[] params) throws Exception {
+        int exitCode = runVerify(params);
+        if (exitCode != 0) {
+            System.exit(exitCode);
+        }
+    }
+
+    static int runVerify(String[] params) throws Exception {
         if (params.length == 0) {
             printUsage(HELP_PAGE_VERIFY);
-            return;
+            return 0;
         }
 
         File inputApk = null;
@@ -617,7 +628,7 @@ public class ApkSignerTool {
                 warningsTreatedAsErrors = optionsParser.getOptionalBooleanValue(true);
             } else if (("help".equals(optionName)) || ("h".equals(optionName))) {
                 printUsage(HELP_PAGE_VERIFY);
-                return;
+                return 0;
             } else if ("v4-signature-file".equals(optionName)) {
                 v4SignatureFile = new File(optionsParser.getRequiredValue(
                         "Input V4 Signature File"));
@@ -722,6 +733,22 @@ public class ApkSignerTool {
                 System.out.println(
                         "Verified using v4 scheme (APK Signature Scheme v4): "
                                 + result.isVerifiedUsingV4Scheme());
+                if (v4SignatureFile != null) {
+                    System.out.println(
+                            "Verified using v4.2 extension region: "
+                                    + result.isVerifiedUsingV42ExtensionRegion());
+                    for (ApkVerifier.Result.V42EntryInfo entry : result.getV42Entries()) {
+                        System.out.println(
+                                String.format(
+                                        Locale.US,
+                                        "  v4.2 entry: blockId=0x%08x, version=%d,"
+                                                + " minSdkVersion=%d, maxSdkVersion=%d",
+                                        entry.getBlockId(),
+                                        entry.getEntryVersion(),
+                                        entry.getMinSdkVersion(),
+                                        entry.getMaxSdkVersion()));
+                    }
+                }
                 System.out.println("Verified for SourceStamp: " + result.isSourceStampVerified());
                 if (!verifySourceStamp) {
                     System.out.println("Number of signers: " + signerCerts.size());
@@ -872,6 +899,11 @@ public class ApkSignerTool {
                     System.err.println(
                             "ERROR: APK Signature Scheme v3.2 " + signerName + ": " + error);
                 }
+                for (ApkVerifier.IssueWithParams warning : hybridClassicalSigner.getWarnings()) {
+                    warningsEncountered = true;
+                    warningsOut.println(
+                            "WARNING: APK Signature Scheme v3.2 " + signerName + ": " + warning);
+                }
             }
             ApkVerifier.Result.V3SchemeSignerInfo hybridPqcSigner =
                     result.getV32SchemeSigner().getPqcSignerInfo();
@@ -880,6 +912,53 @@ public class ApkSignerTool {
                 for (ApkVerifier.IssueWithParams error : hybridPqcSigner.getErrors()) {
                     System.err.println(
                             "ERROR: APK Signature Scheme v3.2 " + signerName + ": " + error);
+                }
+                for (ApkVerifier.IssueWithParams warning : hybridPqcSigner.getWarnings()) {
+                    warningsEncountered = true;
+                    warningsOut.println(
+                            "WARNING: APK Signature Scheme v3.2 " + signerName + ": " + warning);
+                }
+            }
+        }
+        for (ApkVerifier.Result.V4SchemeSignerInfo signer : result.getV4SchemeSigners()) {
+            String signerName =
+                    signer.getBlockId() != 0
+                            ? String.format(
+                                    Locale.US,
+                                    "blockId=0x%08x signer #%d",
+                                    signer.getBlockId(),
+                                    signer.getIndex() + 1)
+                            : "signer #" + (signer.getIndex() + 1);
+            for (ApkVerifier.IssueWithParams error : signer.getErrors()) {
+                System.err.println(
+                        "ERROR: APK Signature Scheme v4 " + signerName + ": " + error);
+            }
+            for (ApkVerifier.IssueWithParams warning : signer.getWarnings()) {
+                warningsEncountered = true;
+                warningsOut.println(
+                        "WARNING: APK Signature Scheme v4 " + signerName + ": " + warning);
+            }
+        }
+        for (ApkVerifier.Result.V42EntryInfo entry : result.getV42Entries()) {
+            String entryDesc =
+                    String.format(
+                            Locale.US,
+                            "entry (blockId=0x%08x, version=%d, minSdkVersion=%d,"
+                                    + " maxSdkVersion=%d)",
+                            entry.getBlockId(),
+                            entry.getEntryVersion(),
+                            entry.getMinSdkVersion(),
+                            entry.getMaxSdkVersion());
+            for (ApkVerifier.Result.V4SchemeSignerInfo signer : entry.getSigners()) {
+                String signerName = entryDesc + " signer #" + (signer.getIndex() + 1);
+                for (ApkVerifier.IssueWithParams error : signer.getErrors()) {
+                    System.err.println(
+                            "ERROR: APK Signature Scheme v4.2 " + signerName + ": " + error);
+                }
+                for (ApkVerifier.IssueWithParams warning : signer.getWarnings()) {
+                    warningsEncountered = true;
+                    warningsOut.println(
+                            "WARNING: APK Signature Scheme v4.2 " + signerName + ": " + warning);
                 }
             }
         }
@@ -897,13 +976,12 @@ public class ApkSignerTool {
         }
 
         if (!verified) {
-            System.exit(1);
-            return;
+            return 1;
         }
         if ((warningsTreatedAsErrors) && (warningsEncountered)) {
-            System.exit(1);
-            return;
+            return 1;
         }
+        return 0;
     }
 
     private static void rotate(String[] params) throws Exception {

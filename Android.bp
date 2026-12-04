@@ -167,13 +167,19 @@ java_binary_host {
 
 java_test_host {
     name: "apksig-test",
-    srcs: ["src/test/java/**/*.java"],
+    srcs: [
+        "src/test/java/**/*.java",
+        "src/apksigner/java/**/*.java",
+    ],
     exclude_srcs: [
         "src/test/java/com/android/apksig/kms/KeyWrapper.java",
         "src/test/java/com/android/apksig/kms/aws/AwsTestData.java",
         "src/test/java/com/android/apksig/kms/gcp/GcpTestData.java",
     ],
-    java_resource_dirs: ["src/test/resources"],
+    java_resource_dirs: [
+        "src/test/resources",
+        "src/apksigner/java",
+    ],
     static_libs: [
         "apksig",
         "awssdk-kms",
