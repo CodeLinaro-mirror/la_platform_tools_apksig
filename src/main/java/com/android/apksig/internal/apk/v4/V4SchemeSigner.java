@@ -302,11 +302,20 @@ public abstract class V4SchemeSigner {
 
         final long fileSize = apkContent.size();
 
+        boolean needsClassicalApkDigests =
+                signerConfig.v4Config != null || signerConfig.v41Config != null;
+        for (ExtensionEntryConfig entryConfig : signerConfig.extensionEntries) {
+            if (entryConfig.blockId == APK_SIGNATURE_SCHEME_V31_BLOCK_ID) {
+                needsClassicalApkDigests = true;
+            }
+        }
+
         // Obtaining the strongest supported digest for each of the v2/v3/v3.1 blocks
         // (CHUNKED_SHA256 or CHUNKED_SHA512) when legacy/V4.1 signers are configured.
+        List<V3SignerDigest> v31SignerDigests = new ArrayList<>();
         final Map<Integer, byte[]> apkDigests =
-                (signerConfig.v4Config != null || signerConfig.v41Config != null)
-                        ? getApkDigests(apkContent)
+                needsClassicalApkDigests
+                        ? getApkDigests(apkContent, v31SignerDigests)
                         : Collections.emptyMap();
 
         HybridDigests hybridDigests = null;
@@ -348,6 +357,7 @@ public abstract class V4SchemeSigner {
                             signerConfig,
                             hashingInfo,
                             apkDigests,
+                            v31SignerDigests,
                             hybridDigests,
                             additionalData,
                             fileSize);
@@ -447,6 +457,7 @@ public abstract class V4SchemeSigner {
             SignerConfig signerConfig,
             V4Signature.HashingInfo hashingInfo,
             Map<Integer, byte[]> apkDigests,
+            List<V3SignerDigest> v31SignerDigests,
             HybridDigests hybridDigests,
             byte[] additionalData,
             long fileSize)
@@ -457,6 +468,10 @@ public abstract class V4SchemeSigner {
             byte[] apkDigest = apkDigests.containsKey(VERSION_APK_SIGNATURE_SCHEME_V3)
                     ? apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V3)
                     : apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V2);
+            if (apkDigest == null) {
+                throw new SignatureException(
+                        "V4 cannot be signed without a V2 or V3.0 content digest");
+            }
             signingInfo = generateSigningInfo(signerConfig.v4Config,
                     hashingInfo, apkDigest, additionalData, fileSize);
         } else {
@@ -465,11 +480,16 @@ public abstract class V4SchemeSigner {
 
         final V4Signature.SigningInfos signingInfos;
         if (signerConfig.v41Config != null) {
-            if (!apkDigests.containsKey(VERSION_APK_SIGNATURE_SCHEME_V31)) {
+            if (v31SignerDigests.isEmpty()) {
                 throw new SignatureException(
                         "V4.1 cannot be signed without a V3.1 content digest");
             }
-            byte[] apkDigest = apkDigests.get(VERSION_APK_SIGNATURE_SCHEME_V31);
+            byte[] apkDigest =
+                    selectV31Digest(
+                            signerConfig.v41Config,
+                            signerConfig.v41Config.minSdkVersion,
+                            signerConfig.v41Config.maxSdkVersion,
+                            v31SignerDigests);
             final V4Signature.SigningInfoBlock extSigningBlock = new V4Signature.SigningInfoBlock(
                     APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                     generateSigningInfo(signerConfig.v41Config, hashingInfo, apkDigest,
@@ -509,6 +529,17 @@ public abstract class V4SchemeSigner {
                                     "V4.2 V3.2 extension entry signer certificate does not match"
                                             + " any V3.2 signer in the APK");
                         }
+                    } else if (entryConfig.blockId == APK_SIGNATURE_SCHEME_V31_BLOCK_ID) {
+                        if (v31SignerDigests.isEmpty()) {
+                            throw new SignatureException(
+                                    "V4.2 V3.1 extension entry requires a V3.1 content digest");
+                        }
+                        signerApkDigest =
+                                selectV31Digest(
+                                        sc,
+                                        entryConfig.minSdkVersion,
+                                        entryConfig.maxSdkVersion,
+                                        v31SignerDigests);
                     } else {
                         throw new InvalidKeyException(
                                 "Unsupported extension entry blockId: 0x"
@@ -539,16 +570,59 @@ public abstract class V4SchemeSigner {
                 extensionRegionBytes);
     }
 
+    private static byte[] selectV31Digest(
+            ApkSigningBlockUtils.SignerConfig signerConfig,
+            int minSdkVersion,
+            int maxSdkVersion,
+            List<V3SignerDigest> v31SignerDigests)
+            throws CertificateEncodingException, InvalidKeyException {
+        if (v31SignerDigests == null || v31SignerDigests.isEmpty()) {
+            throw new InvalidKeyException("No V3.1 signer digests available");
+        }
+        if (signerConfig.certificates.isEmpty()) {
+            throw new InvalidKeyException("No certificates configured for V3.1 signer");
+        }
+        byte[] targetCert = signerConfig.certificates.get(0).getEncoded();
+        V3SignerDigest matched = null;
+        for (V3SignerDigest d : v31SignerDigests) {
+            // Direct V4SchemeSigner.SignerConfig callers may leave minSdkVersion unset (<= 0) on
+            // v41Config; in that case match by certificate and fail closed below if ambiguous.
+            boolean rangeMatches =
+                    (minSdkVersion <= 0)
+                            || (d.minSdkVersion <= maxSdkVersion
+                                    && minSdkVersion <= d.maxSdkVersion);
+            if (rangeMatches && Arrays.equals(d.encodedCert, targetCert)) {
+                if (matched != null) {
+                    throw new InvalidKeyException(
+                            "V4 V3.1 signer configuration ["
+                                    + minSdkVersion
+                                    + ", "
+                                    + maxSdkVersion
+                                    + "] ambiguously matches multiple V3.1 signers in the APK");
+                }
+                matched = d;
+            }
+        }
+        if (matched != null) {
+            return matched.digest;
+        }
+        throw new InvalidKeyException(
+                "V4 V3.1 signer configuration does not match any V3.1 signer in the APK");
+    }
+
     /**
      * Returns a {@code Map} from the APK signature scheme version to a {@code byte[]} of the
-     * strongest supported content digest found in that version's signature block for the V2,
-     * V3, and V3.1 signatures in the provided {@code apk}.
+     * strongest supported content digest found in that version's signature block for the V2 and
+     * V3.0 signatures in the provided {@code apk}, and populates {@code outV31SignerDigests} with
+     * the per-signer V3.1 digests when a V3.1 block is present.
      *
      * <p>If a supported content digest algorithm is not found in any of the signature blocks,
      * or if the APK is not signed by any of these signature schemes, then an {@code IOException}
      * is thrown.
      */
-    private static Map<Integer, byte[]> getApkDigests(DataSource apk) throws IOException {
+    private static Map<Integer, byte[]> getApkDigests(
+            DataSource apk, List<V3SignerDigest> outV31SignerDigests)
+            throws IOException, InvalidKeyException {
         ApkUtils.ZipSections zipSections;
         try {
             zipSections = ApkUtils.findZipSections(apk);
@@ -558,16 +632,25 @@ public abstract class V4SchemeSigner {
 
         Map<Integer, byte[]> sigSchemeToDigest = new HashMap<>(1);
         try {
-            byte[] digest = getBestV3Digest(apk, zipSections, VERSION_APK_SIGNATURE_SCHEME_V31);
-            sigSchemeToDigest.put(VERSION_APK_SIGNATURE_SCHEME_V31, digest);
-        } catch (SignatureException expected) {
-            // It is expected to catch a SignatureException if the APK does not have a v3.1
+            List<V3SignerDigest> v31Digests = getV31SignerDigests(apk, zipSections);
+            if (outV31SignerDigests != null) {
+                outV31SignerDigests.addAll(v31Digests);
+            }
+        } catch (SignatureException e) {
+            if (!(e.getCause() instanceof ApkSigningBlockUtils.SignatureNotFoundException)) {
+                String msg =
+                        e.getMessage() != null
+                                ? "Failed to extract V3.1 signer digests: " + e.getMessage()
+                                : "Failed to extract V3.1 signer digests";
+                throw new InvalidKeyException(msg, e);
+            }
+            // It is expected to catch a SignatureNotFoundException if the APK does not have a v3.1
             // signature.
         }
 
         SignatureException v3Exception = null;
         try {
-            byte[] digest =  getBestV3Digest(apk, zipSections, VERSION_APK_SIGNATURE_SCHEME_V3);
+            byte[] digest = getBestV3Digest(apk, zipSections);
             sigSchemeToDigest.put(VERSION_APK_SIGNATURE_SCHEME_V3, digest);
         } catch (SignatureException e) {
             v3Exception = e;
@@ -581,7 +664,8 @@ public abstract class V4SchemeSigner {
             v2Exception = e;
         }
 
-        if (sigSchemeToDigest.size() > 0) {
+        if (!sigSchemeToDigest.isEmpty()
+                || (outV31SignerDigests != null && !outV31SignerDigests.isEmpty())) {
             return sigSchemeToDigest;
         }
 
@@ -590,26 +674,98 @@ public abstract class V4SchemeSigner {
                         + v2Exception);
     }
 
-    private static byte[] getBestV3Digest(DataSource apk, ApkUtils.ZipSections zipSections,
-            int v3SchemeVersion) throws SignatureException {
-        final Set<ContentDigestAlgorithm> contentDigestsToVerify = new HashSet<>(1);
-        final ApkSigningBlockUtils.Result result = new ApkSigningBlockUtils.Result(
-                v3SchemeVersion);
-        final int blockId;
-        switch (v3SchemeVersion) {
-            case VERSION_APK_SIGNATURE_SCHEME_V31:
-                blockId = APK_SIGNATURE_SCHEME_V31_BLOCK_ID;
-                break;
-            case VERSION_APK_SIGNATURE_SCHEME_V3:
-                blockId = APK_SIGNATURE_SCHEME_V3_BLOCK_ID;
-                break;
-            default:
-                throw new IllegalArgumentException(
-                        "Invalid V3 scheme provided: " + v3SchemeVersion);
+    private static final class V3SignerDigest {
+        final int minSdkVersion;
+        final int maxSdkVersion;
+        final byte[] encodedCert;
+        final byte[] digest;
+
+        V3SignerDigest(int minSdkVersion, int maxSdkVersion, byte[] encodedCert, byte[] digest) {
+            this.minSdkVersion = minSdkVersion;
+            this.maxSdkVersion = maxSdkVersion;
+            this.encodedCert = encodedCert;
+            this.digest = digest;
         }
+    }
+
+    private static List<V3SignerDigest> getV31SignerDigests(
+            DataSource apk, ApkUtils.ZipSections zipSections) throws SignatureException {
+        final Set<ContentDigestAlgorithm> contentDigestsToVerify = new HashSet<>(1);
+        final ApkSigningBlockUtils.Result result =
+                new ApkSigningBlockUtils.Result(VERSION_APK_SIGNATURE_SCHEME_V31);
         try {
             final SignatureInfo signatureInfo =
-                    ApkSigningBlockUtils.findSignature(apk, zipSections, blockId, result);
+                    ApkSigningBlockUtils.findSignature(
+                            apk, zipSections, APK_SIGNATURE_SCHEME_V31_BLOCK_ID, result);
+            final ByteBuffer apkSignatureSchemeV31Block = signatureInfo.signatureBlock;
+            V3SchemeVerifier.parseSigners(
+                    apkSignatureSchemeV31Block, contentDigestsToVerify, result);
+        } catch (Exception e) {
+            throw new SignatureException("Failed to extract and parse v3.1 block", e);
+        }
+
+        if (result.signers.isEmpty()) {
+            throw new SignatureException(
+                    "Should have at least one v3.1 signer, errors: " + result.getErrors());
+        }
+
+        for (int i = 0; i < result.signers.size(); i++) {
+            ApkSigningBlockUtils.Result.SignerInfo a = result.signers.get(i);
+            if (a.containsErrors()) {
+                throw new SignatureException("Parsing failed: " + a.getErrors());
+            }
+            if (a.certs.isEmpty()) {
+                throw new SignatureException("V3.1 signer has no certificates");
+            }
+            for (int j = i + 1; j < result.signers.size(); j++) {
+                ApkSigningBlockUtils.Result.SignerInfo b = result.signers.get(j);
+                if (a.minSdkVersion <= b.maxSdkVersion && b.minSdkVersion <= a.maxSdkVersion) {
+                    if (V3SchemeVerifier.signerTargetsDevRelease(a)
+                            || V3SchemeVerifier.signerTargetsDevRelease(b)) {
+                        throw new SignatureException(
+                                "V4.2 does not support a development-release V3.1 signer combined"
+                                        + " with another V3.1 signer");
+                    }
+                    throw new SignatureException(
+                            "V4 signature scheme does not support V3.1 signers with overlapping"
+                                    + " SDK ranges: ["
+                                    + a.minSdkVersion
+                                    + ", "
+                                    + a.maxSdkVersion
+                                    + "] and ["
+                                    + b.minSdkVersion
+                                    + ", "
+                                    + b.maxSdkVersion
+                                    + "]");
+                }
+            }
+        }
+
+        List<V3SignerDigest> digests = new ArrayList<>(result.signers.size());
+        for (ApkSigningBlockUtils.Result.SignerInfo signer : result.signers) {
+            try {
+                digests.add(
+                        new V3SignerDigest(
+                                signer.minSdkVersion,
+                                signer.maxSdkVersion,
+                                signer.certs.get(0).getEncoded(),
+                                pickBestDigest(signer.contentDigests)));
+            } catch (CertificateEncodingException e) {
+                throw new SignatureException("Failed to encode V3.1 signer certificate", e);
+            }
+        }
+        return digests;
+    }
+
+    private static byte[] getBestV3Digest(DataSource apk, ApkUtils.ZipSections zipSections)
+            throws SignatureException {
+        final Set<ContentDigestAlgorithm> contentDigestsToVerify = new HashSet<>(1);
+        final ApkSigningBlockUtils.Result result =
+                new ApkSigningBlockUtils.Result(VERSION_APK_SIGNATURE_SCHEME_V3);
+        try {
+            final SignatureInfo signatureInfo =
+                    ApkSigningBlockUtils.findSignature(
+                            apk, zipSections, APK_SIGNATURE_SCHEME_V3_BLOCK_ID, result);
             final ByteBuffer apkSignatureSchemeV3Block = signatureInfo.signatureBlock;
             V3SchemeVerifier.parseSigners(apkSignatureSchemeV3Block, contentDigestsToVerify,
                     result);
