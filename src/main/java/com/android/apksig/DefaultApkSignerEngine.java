@@ -44,6 +44,7 @@ import com.android.apksig.internal.apk.v2.V2SchemeConstants;
 import com.android.apksig.internal.apk.v2.V2SchemeSigner;
 import com.android.apksig.internal.apk.v3.V3SchemeConstants;
 import com.android.apksig.internal.apk.v3.V3SchemeSigner;
+import com.android.apksig.internal.apk.v4.V4ExtensionRegion;
 import com.android.apksig.internal.apk.v4.V4SchemeSigner;
 import com.android.apksig.internal.apk.v4.V4Signature;
 import com.android.apksig.internal.jar.ManifestParser;
@@ -575,23 +576,58 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
             List<ApkSigningBlockUtils.SignerConfig> hybridSignerConfigs =
                     createHybridSignerConfig(false);
             ApkSigningBlockUtils.SignerConfig firstHybrid = hybridSignerConfigs.get(0);
+            int hybridFlags =
+                    firstHybrid.signerTargetsDevRelease
+                            ? V4ExtensionRegion.ENTRY_FLAG_TARGETS_DEV_RELEASE
+                            : 0;
             extensionEntries.add(
                     new V4SchemeSigner.ExtensionEntryConfig(
                             V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                             firstHybrid.minSdkVersion,
                             firstHybrid.maxSdkVersion,
+                            hybridFlags,
                             hybridSignerConfigs));
         }
         if (includeExtensionEntries && v41Configs != null && !v41Configs.isEmpty()) {
-            for (int i = 0; i < v41Configs.size(); i++) {
-                ApkSigningBlockUtils.SignerConfig a = v41Configs.get(i);
-                for (int j = i + 1; j < v41Configs.size(); j++) {
-                    ApkSigningBlockUtils.SignerConfig b = v41Configs.get(j);
+            List<ApkSigningBlockUtils.SignerConfig> sortedV41 = new ArrayList<>(v41Configs);
+            sortedV41.sort((a, b) -> {
+                int cmp = Integer.compare(a.minSdkVersion, b.minSdkVersion);
+                if (cmp != 0) {
+                    return cmp;
+                }
+                return Boolean.compare(a.signerTargetsDevRelease, b.signerTargetsDevRelease);
+            });
+            // The first V3.1 signer is placed in the legacy V4.1 SigningInfoBlock; 2nd+ V3.1
+            // signers are emitted as 0x1b93ad61 extension entries. Extension entries must never
+            // overlap each other (platform selection stops at the first matching entry), while the
+            // legacy V4.1 signer may share its maxSdkVersion boundary with a single dev-flagged
+            // extension entry (which REL builds skip, falling back to the legacy V4.1 slot).
+            for (int i = 0; i < sortedV41.size(); i++) {
+                ApkSigningBlockUtils.SignerConfig a = sortedV41.get(i);
+                for (int j = i + 1; j < sortedV41.size(); j++) {
+                    ApkSigningBlockUtils.SignerConfig b = sortedV41.get(j);
                     if (a.minSdkVersion <= b.maxSdkVersion && b.minSdkVersion <= a.maxSdkVersion) {
+                        boolean allowedLegacyToDevBoundary =
+                                (i == 0)
+                                        && !a.signerTargetsDevRelease
+                                        && b.signerTargetsDevRelease
+                                        && (a.maxSdkVersion == b.minSdkVersion)
+                                        && (b.minSdkVersion >= AndroidSdkVersion.C);
+                        if (allowedLegacyToDevBoundary) {
+                            continue;
+                        }
                         if (a.signerTargetsDevRelease || b.signerTargetsDevRelease) {
                             throw new InvalidKeyException(
-                                    "V4.2 does not support a development-release V3.1 signer"
-                                            + " combined with another V3.1 signer");
+                                    "V4.2 does not support V3.1 signers with overlapping SDK ranges"
+                                            + " involving a development-release signer: ["
+                                            + a.minSdkVersion
+                                            + ", "
+                                            + a.maxSdkVersion
+                                            + "] and ["
+                                            + b.minSdkVersion
+                                            + ", "
+                                            + b.maxSdkVersion
+                                            + "]");
                         }
                         throw new InvalidKeyException(
                                 "The V4 signature scheme does not support V3.1 signers with"
@@ -599,20 +635,26 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
                     }
                 }
             }
-            List<ApkSigningBlockUtils.SignerConfig> sortedV41 = new ArrayList<>(v41Configs);
-            sortedV41.sort((a, b) -> Integer.compare(a.minSdkVersion, b.minSdkVersion));
-            if (sortedV41.size() > 1 && sortedV41.get(1).minSdkVersion <= AndroidSdkVersion.C) {
-                if (sortedV41.get(0).signerTargetsDevRelease
-                        || sortedV41.get(1).signerTargetsDevRelease) {
+            for (int i = 1; i < sortedV41.size(); i++) {
+                ApkSigningBlockUtils.SignerConfig ext = sortedV41.get(i);
+                int minAllowedExtSdk =
+                        ext.signerTargetsDevRelease ? AndroidSdkVersion.C : AndroidSdkVersion.C + 1;
+                if (ext.minSdkVersion < minAllowedExtSdk) {
+                    if (ext.signerTargetsDevRelease) {
+                        throw new InvalidKeyException(
+                                "V4.2 only supports a development-release V3.1 extension entry"
+                                        + " targeting encoded SDK >= "
+                                        + AndroidSdkVersion.C
+                                        + "; got "
+                                        + ext.minSdkVersion);
+                    }
                     throw new InvalidKeyException(
-                            "V4.2 does not support a development-release V3.1 signer combined with"
-                                    + " another V3.1 signer");
+                            "The V4 signature scheme only supports one V3.1 signer targeting"
+                                    + " SDK <= "
+                                    + AndroidSdkVersion.C
+                                    + "; additional V3.1 signers must target SDK >= "
+                                    + (AndroidSdkVersion.C + 1));
                 }
-                throw new InvalidKeyException(
-                        "The V4 signature scheme only supports one V3.1 signer targeting SDK <= "
-                                + AndroidSdkVersion.C
-                                + "; additional V3.1 signers must target SDK >= "
-                                + (AndroidSdkVersion.C + 1));
             }
             ApkSigningBlockUtils.SignerConfig firstV41 = sortedV41.get(0);
             // Always place the first V3.1 signer in the legacy V4.1 SigningInfoBlock (even when
@@ -622,11 +664,16 @@ public class DefaultApkSignerEngine implements ApkSignerEngine {
             v41Configs = Collections.singletonList(firstV41);
             for (int i = 1; i < sortedV41.size(); i++) {
                 ApkSigningBlockUtils.SignerConfig extV41 = sortedV41.get(i);
+                int extFlags =
+                        extV41.signerTargetsDevRelease
+                                ? V4ExtensionRegion.ENTRY_FLAG_TARGETS_DEV_RELEASE
+                                : 0;
                 extensionEntries.add(
                         new V4SchemeSigner.ExtensionEntryConfig(
                                 V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                                 extV41.minSdkVersion,
                                 extV41.maxSdkVersion,
+                                extFlags,
                                 Collections.singletonList(extV41)));
             }
         } else if (!includeExtensionEntries && v41Configs != null && v41Configs.size() > 1) {

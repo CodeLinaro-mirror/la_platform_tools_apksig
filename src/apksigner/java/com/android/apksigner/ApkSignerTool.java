@@ -742,11 +742,12 @@ public class ApkSignerTool {
                                 String.format(
                                         Locale.US,
                                         "  v4.2 entry: blockId=0x%08x, version=%d,"
-                                                + " minSdkVersion=%d, maxSdkVersion=%d",
+                                                + " minSdkVersion=%d, maxSdkVersion=%d, flags=%s",
                                         entry.getBlockId(),
                                         entry.getEntryVersion(),
                                         entry.getMinSdkVersion(),
-                                        entry.getMaxSdkVersion()));
+                                        entry.getMaxSdkVersion(),
+                                        formatV42EntryFlags(entry)));
                     }
                 }
                 System.out.println("Verified for SourceStamp: " + result.isSourceStampVerified());
@@ -944,11 +945,12 @@ public class ApkSignerTool {
                     String.format(
                             Locale.US,
                             "entry (blockId=0x%08x, version=%d, minSdkVersion=%d,"
-                                    + " maxSdkVersion=%d)",
+                                    + " maxSdkVersion=%d, flags=%s)",
                             entry.getBlockId(),
                             entry.getEntryVersion(),
                             entry.getMinSdkVersion(),
-                            entry.getMaxSdkVersion());
+                            entry.getMaxSdkVersion(),
+                            formatV42EntryFlags(entry));
             for (ApkVerifier.Result.V4SchemeSignerInfo signer : entry.getSigners()) {
                 String signerName = entryDesc + " signer #" + (signer.getIndex() + 1);
                 for (ApkVerifier.IssueWithParams error : signer.getErrors()) {
@@ -982,6 +984,14 @@ public class ApkSignerTool {
             return 1;
         }
         return 0;
+    }
+
+    private static String formatV42EntryFlags(ApkVerifier.Result.V42EntryInfo entry) {
+        String hex = String.format(Locale.US, "0x%x", entry.getFlags());
+        if (entry.targetsDevRelease()) {
+            return hex + " (TARGETS_DEV_RELEASE)";
+        }
+        return hex;
     }
 
     private static void rotate(String[] params) throws Exception {

@@ -34,6 +34,7 @@ import com.android.apksig.internal.apk.SignatureInfo;
 import com.android.apksig.internal.apk.v2.V2SchemeVerifier;
 import com.android.apksig.internal.apk.v3.V3SchemeSigner;
 import com.android.apksig.internal.apk.v3.V3SchemeVerifier;
+import com.android.apksig.internal.util.AndroidSdkVersion;
 import com.android.apksig.internal.util.Pair;
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.RunnablesExecutor;
@@ -88,16 +89,61 @@ public abstract class V4SchemeSigner {
         public final int blockId;
         public final int minSdkVersion;
         public final int maxSdkVersion;
+
+        /**
+         * The 32-bit entry selection flags bitmask (see {@link
+         * V4ExtensionRegion#ENTRY_FLAG_TARGETS_DEV_RELEASE}); reserved bits must be {@code 0}.
+         */
+        public final int flags;
+
         public final List<ApkSigningBlockUtils.SignerConfig> signers;
 
+        /**
+         * Constructs an extension entry configuration with {@code flags == 0}.
+         *
+         * @param blockId the APK Signing Block ID targeted by the entry
+         * @param minSdkVersion the minimum Android SDK version (inclusive) targeted by the entry
+         * @param maxSdkVersion the maximum Android SDK version (inclusive) targeted by the entry
+         * @param signers the list of signers to include in the entry, or {@code null} for an empty
+         *     list
+         */
         public ExtensionEntryConfig(
                 int blockId,
                 int minSdkVersion,
                 int maxSdkVersion,
                 List<ApkSigningBlockUtils.SignerConfig> signers) {
+            this(blockId, minSdkVersion, maxSdkVersion, /* flags= */ 0, signers);
+        }
+
+        /**
+         * Constructs an extension entry configuration with explicit selection flags.
+         *
+         * @param blockId the APK Signing Block ID targeted by the entry
+         * @param minSdkVersion the minimum Android SDK version (inclusive) targeted by the entry
+         * @param maxSdkVersion the maximum Android SDK version (inclusive) targeted by the entry
+         * @param flags the entry selection flags bitmask (see {@link
+         *     V4ExtensionRegion#ENTRY_FLAG_TARGETS_DEV_RELEASE})
+         * @param signers the list of signers to include in the entry, or {@code null} for an empty
+         *     list
+         * @throws IllegalArgumentException if {@code flags} sets any bit other than {@code
+         *     V4ExtensionRegion.ENTRY_FLAG_TARGETS_DEV_RELEASE}
+         */
+        public ExtensionEntryConfig(
+                int blockId,
+                int minSdkVersion,
+                int maxSdkVersion,
+                int flags,
+                List<ApkSigningBlockUtils.SignerConfig> signers) {
+            if ((flags & ~V4ExtensionRegion.ENTRY_FLAG_TARGETS_DEV_RELEASE) != 0) {
+                throw new IllegalArgumentException(
+                        "Unsupported V4.2 extension entry flags: 0x"
+                                + Integer.toHexString(flags)
+                                + " (reserved bits must be 0)");
+            }
             this.blockId = blockId;
             this.minSdkVersion = minSdkVersion;
             this.maxSdkVersion = maxSdkVersion;
+            this.flags = flags;
             this.signers =
                     signers != null
                             ? Collections.unmodifiableList(new ArrayList<>(signers))
@@ -489,6 +535,7 @@ public abstract class V4SchemeSigner {
                             signerConfig.v41Config,
                             signerConfig.v41Config.minSdkVersion,
                             signerConfig.v41Config.maxSdkVersion,
+                            signerConfig.v41Config.signerTargetsDevRelease,
                             v31SignerDigests);
             final V4Signature.SigningInfoBlock extSigningBlock = new V4Signature.SigningInfoBlock(
                     APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
@@ -509,6 +556,7 @@ public abstract class V4SchemeSigner {
                                 entryConfig.blockId,
                                 entryConfig.minSdkVersion,
                                 entryConfig.maxSdkVersion,
+                                entryConfig.flags,
                                 entryConfig.signers.size());
                 List<V4Signature.SigningInfo> entrySigningInfos =
                         new ArrayList<>(entryConfig.signers.size());
@@ -539,6 +587,10 @@ public abstract class V4SchemeSigner {
                                         sc,
                                         entryConfig.minSdkVersion,
                                         entryConfig.maxSdkVersion,
+                                        (entryConfig.flags
+                                                        & V4ExtensionRegion
+                                                                .ENTRY_FLAG_TARGETS_DEV_RELEASE)
+                                                != 0,
                                         v31SignerDigests);
                     } else {
                         throw new InvalidKeyException(
@@ -554,6 +606,7 @@ public abstract class V4SchemeSigner {
                                 entryConfig.blockId,
                                 entryConfig.minSdkVersion,
                                 entryConfig.maxSdkVersion,
+                                entryConfig.flags,
                                 entrySigningInfos));
             }
             try {
@@ -574,6 +627,7 @@ public abstract class V4SchemeSigner {
             ApkSigningBlockUtils.SignerConfig signerConfig,
             int minSdkVersion,
             int maxSdkVersion,
+            boolean targetsDevRelease,
             List<V3SignerDigest> v31SignerDigests)
             throws CertificateEncodingException, InvalidKeyException {
         if (v31SignerDigests == null || v31SignerDigests.isEmpty()) {
@@ -583,7 +637,7 @@ public abstract class V4SchemeSigner {
             throw new InvalidKeyException("No certificates configured for V3.1 signer");
         }
         byte[] targetCert = signerConfig.certificates.get(0).getEncoded();
-        V3SignerDigest matched = null;
+        List<V3SignerDigest> matches = new ArrayList<>();
         for (V3SignerDigest d : v31SignerDigests) {
             // Direct V4SchemeSigner.SignerConfig callers may leave minSdkVersion unset (<= 0) on
             // v41Config; in that case match by certificate and fail closed below if ambiguous.
@@ -592,19 +646,34 @@ public abstract class V4SchemeSigner {
                             || (d.minSdkVersion <= maxSdkVersion
                                     && minSdkVersion <= d.maxSdkVersion);
             if (rangeMatches && Arrays.equals(d.encodedCert, targetCert)) {
-                if (matched != null) {
-                    throw new InvalidKeyException(
-                            "V4 V3.1 signer configuration ["
-                                    + minSdkVersion
-                                    + ", "
-                                    + maxSdkVersion
-                                    + "] ambiguously matches multiple V3.1 signers in the APK");
-                }
-                matched = d;
+                matches.add(d);
             }
         }
-        if (matched != null) {
-            return matched.digest;
+        if (matches.size() == 1) {
+            return matches.get(0).digest;
+        }
+        if (matches.size() > 1 && minSdkVersion > 0) {
+            V3SignerDigest devFiltered = null;
+            for (V3SignerDigest d : matches) {
+                if (d.targetsDevRelease == targetsDevRelease) {
+                    if (devFiltered != null) {
+                        devFiltered = null;
+                        break;
+                    }
+                    devFiltered = d;
+                }
+            }
+            if (devFiltered != null) {
+                return devFiltered.digest;
+            }
+        }
+        if (matches.size() > 1) {
+            throw new InvalidKeyException(
+                    "V4 V3.1 signer configuration ["
+                            + minSdkVersion
+                            + ", "
+                            + maxSdkVersion
+                            + "] ambiguously matches multiple V3.1 signers in the APK");
         }
         throw new InvalidKeyException(
                 "V4 V3.1 signer configuration does not match any V3.1 signer in the APK");
@@ -677,12 +746,19 @@ public abstract class V4SchemeSigner {
     private static final class V3SignerDigest {
         final int minSdkVersion;
         final int maxSdkVersion;
+        final boolean targetsDevRelease;
         final byte[] encodedCert;
         final byte[] digest;
 
-        V3SignerDigest(int minSdkVersion, int maxSdkVersion, byte[] encodedCert, byte[] digest) {
+        V3SignerDigest(
+                int minSdkVersion,
+                int maxSdkVersion,
+                boolean targetsDevRelease,
+                byte[] encodedCert,
+                byte[] digest) {
             this.minSdkVersion = minSdkVersion;
             this.maxSdkVersion = maxSdkVersion;
+            this.targetsDevRelease = targetsDevRelease;
             this.encodedCert = encodedCert;
             this.digest = digest;
         }
@@ -709,22 +785,57 @@ public abstract class V4SchemeSigner {
                     "Should have at least one v3.1 signer, errors: " + result.getErrors());
         }
 
-        for (int i = 0; i < result.signers.size(); i++) {
-            ApkSigningBlockUtils.Result.SignerInfo a = result.signers.get(i);
-            if (a.containsErrors()) {
-                throw new SignatureException("Parsing failed: " + a.getErrors());
+        List<ApkSigningBlockUtils.Result.SignerInfo> sortedSigners =
+                new ArrayList<>(result.signers);
+        for (ApkSigningBlockUtils.Result.SignerInfo signer : sortedSigners) {
+            if (signer.containsErrors()) {
+                throw new SignatureException("Parsing failed: " + signer.getErrors());
             }
-            if (a.certs.isEmpty()) {
+            if (signer.certs.isEmpty()) {
                 throw new SignatureException("V3.1 signer has no certificates");
             }
-            for (int j = i + 1; j < result.signers.size(); j++) {
-                ApkSigningBlockUtils.Result.SignerInfo b = result.signers.get(j);
+        }
+        sortedSigners.sort((a, b) -> {
+            int cmp = Integer.compare(a.minSdkVersion, b.minSdkVersion);
+            if (cmp != 0) {
+                return cmp;
+            }
+            return Boolean.compare(
+                    V3SchemeVerifier.signerTargetsDevRelease(a),
+                    V3SchemeVerifier.signerTargetsDevRelease(b));
+        });
+
+        // V4.2 allows the lowest-SDK V3.1 signer to share its maxSdkVersion boundary (N >= 37)
+        // with a single development-release V3.1 signer emitted as a dev-flagged 0x1b93ad61
+        // extension entry; all other V3.1 SDK overlaps are rejected.
+        for (int i = 0; i < sortedSigners.size(); i++) {
+            ApkSigningBlockUtils.Result.SignerInfo a = sortedSigners.get(i);
+            boolean aDev = V3SchemeVerifier.signerTargetsDevRelease(a);
+            for (int j = i + 1; j < sortedSigners.size(); j++) {
+                ApkSigningBlockUtils.Result.SignerInfo b = sortedSigners.get(j);
+                boolean bDev = V3SchemeVerifier.signerTargetsDevRelease(b);
                 if (a.minSdkVersion <= b.maxSdkVersion && b.minSdkVersion <= a.maxSdkVersion) {
-                    if (V3SchemeVerifier.signerTargetsDevRelease(a)
-                            || V3SchemeVerifier.signerTargetsDevRelease(b)) {
+                    boolean allowedLegacyToDevBoundary =
+                            (i == 0)
+                                    && !aDev
+                                    && bDev
+                                    && (a.maxSdkVersion == b.minSdkVersion)
+                                    && (b.minSdkVersion >= AndroidSdkVersion.C);
+                    if (allowedLegacyToDevBoundary) {
+                        continue;
+                    }
+                    if (aDev || bDev) {
                         throw new SignatureException(
-                                "V4.2 does not support a development-release V3.1 signer combined"
-                                        + " with another V3.1 signer");
+                                "V4.2 does not support V3.1 signers with overlapping SDK ranges"
+                                        + " involving a development-release signer: ["
+                                        + a.minSdkVersion
+                                        + ", "
+                                        + a.maxSdkVersion
+                                        + "] and ["
+                                        + b.minSdkVersion
+                                        + ", "
+                                        + b.maxSdkVersion
+                                        + "]");
                     }
                     throw new SignatureException(
                             "V4 signature scheme does not support V3.1 signers with overlapping"
@@ -741,13 +852,14 @@ public abstract class V4SchemeSigner {
             }
         }
 
-        List<V3SignerDigest> digests = new ArrayList<>(result.signers.size());
-        for (ApkSigningBlockUtils.Result.SignerInfo signer : result.signers) {
+        List<V3SignerDigest> digests = new ArrayList<>(sortedSigners.size());
+        for (ApkSigningBlockUtils.Result.SignerInfo signer : sortedSigners) {
             try {
                 digests.add(
                         new V3SignerDigest(
                                 signer.minSdkVersion,
                                 signer.maxSdkVersion,
+                                V3SchemeVerifier.signerTargetsDevRelease(signer),
                                 signer.certs.get(0).getEncoded(),
                                 pickBestDigest(signer.contentDigests)));
             } catch (CertificateEncodingException e) {

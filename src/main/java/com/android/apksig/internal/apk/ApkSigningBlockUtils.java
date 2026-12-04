@@ -1473,18 +1473,40 @@ public class ApkSigningBlockUtils {
             public final int minSdkVersion;
             public final int maxSdkVersion;
             public final int entryVersion;
+
+            /**
+             * The raw 32-bit entry selection flags bitmask; bit 0 marks an entry targeting a
+             * platform release under development and unrecognized bits are ignored.
+             */
+            public final int flags;
+
             public final List<SignerInfo> signers;
 
+            /**
+             * Constructs a V4.2 extension entry verification summary.
+             *
+             * @param blockId the APK Signing Block ID targeted by the entry
+             * @param minSdkVersion the minimum Android SDK version (inclusive) targeted by the
+             *     entry
+             * @param maxSdkVersion the maximum Android SDK version (inclusive) targeted by the
+             *     entry
+             * @param entryVersion the wire format version of the entry
+             * @param flags the entry selection flags bitmask
+             * @param signers the parsed and verified signer records, or {@code null} or empty for
+             *     unsupported versions
+             */
             public V42EntryInfo(
                     int blockId,
                     int minSdkVersion,
                     int maxSdkVersion,
                     int entryVersion,
+                    int flags,
                     List<SignerInfo> signers) {
                 this.blockId = blockId;
                 this.minSdkVersion = minSdkVersion;
                 this.maxSdkVersion = maxSdkVersion;
                 this.entryVersion = entryVersion;
+                this.flags = flags;
                 this.signers =
                         signers != null
                                 ? Collections.unmodifiableList(new ArrayList<>(signers))

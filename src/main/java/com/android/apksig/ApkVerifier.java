@@ -1323,8 +1323,10 @@ public class ApkVerifier {
             }
         }
 
-        // 2. If V3.2 verified, cross-check 0x70e1c89f entries and verify SDK coverage.
-        List<int[]> v32CoveredIntervals = new ArrayList<>();
+        // 2. If V3.2 verified, cross-check 0x70e1c89f entries and verify SDK coverage on both
+        // released (REL) and development builds.
+        List<int[]> v32CoveredRel = new ArrayList<>();
+        List<int[]> v32CoveredDev = new ArrayList<>();
         if (result.isVerifiedUsingV32Scheme() && result.getV32SchemeSigner() != null) {
             Result.V32SchemeSignerInfo v32Signer = result.getV32SchemeSigner();
             Result.V3SchemeSignerInfo classicalV32 = v32Signer.getClassicalSignerInfo();
@@ -1339,7 +1341,12 @@ public class ApkVerifier {
                 result.addWarning(Issue.V42_SIG_HYBRID_TARGETS_SDK_37, pqcV32.getMinSdkVersion());
             }
 
-            List<int[]> v32EntryIntervals = new ArrayList<>();
+            int[] v32SignerRel =
+                    effectiveSignerRange(pqcV32, MIN_SDK_WITH_V32_SUPPORT, /* isRelease= */ true);
+            int[] v32SignerDev =
+                    effectiveSignerRange(pqcV32, MIN_SDK_WITH_V32_SUPPORT, /* isRelease= */ false);
+            List<int[]> v32EntryRelIntervals = new ArrayList<>();
+            List<int[]> v32EntryDevIntervals = new ArrayList<>();
             for (Result.V42EntryInfo entry : v42Entries) {
                 if (entry.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1
                         || entry.getBlockId()
@@ -1365,9 +1372,11 @@ public class ApkVerifier {
                             isS1Pqc ? "PQC" : "classical");
                     return;
                 }
-                int overlapMin = Math.max(entry.getMinSdkVersion(), pqcV32.getMinSdkVersion());
-                int overlapMax = Math.min(entry.getMaxSdkVersion(), pqcV32.getMaxSdkVersion());
-                if (overlapMin <= overlapMax) {
+                int[] entryRel = effectiveEntryRange(entry, /* isRelease= */ true);
+                int[] entryDev = effectiveEntryRange(entry, /* isRelease= */ false);
+                int[] relOverlap = intersectRanges(entryRel, v32SignerRel);
+                int[] devOverlap = intersectRanges(entryDev, v32SignerDev);
+                if (relOverlap != null || devOverlap != null) {
                     Result.V4SchemeSignerInfo v4Classical = isS1Pqc ? s2 : s1;
                     Result.V4SchemeSignerInfo v4Pqc = isS1Pqc ? s1 : s2;
                     checkV4SingleSignerInfo(classicalV32, v4Classical, result);
@@ -1375,10 +1384,14 @@ public class ApkVerifier {
                     if (result.containsErrors()) {
                         return;
                     }
-                    v32EntryIntervals.add(
-                            new int[] {entry.getMinSdkVersion(), entry.getMaxSdkVersion()});
+                    if (entryRel != null) {
+                        v32EntryRelIntervals.add(entryRel);
+                    }
+                    if (entryDev != null) {
+                        v32EntryDevIntervals.add(entryDev);
+                    }
                     if (overlapsV42CheckedWindow(
-                            overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+                            relOverlap, devOverlap, minSdkVersion, maxSdkVersion)) {
                         hasMatchedV42Entry = true;
                     }
                 } else {
@@ -1390,28 +1403,43 @@ public class ApkVerifier {
                 }
             }
 
-            int pqcMinReleasedSdk =
-                    pqcV32.getMinSdkVersion() + (pqcV32.getSignerTargetsDevRelease() ? 1 : 0);
-            int hybridMinSdk =
-                    Math.max(
-                            minSdkVersion,
-                            Math.max(MIN_SDK_WITH_V32_SUPPORT, pqcV32.getMinSdkVersion()));
-            int hybridMaxSdk = Math.min(maxSdkVersion, pqcV32.getMaxSdkVersion());
-            int[] gap = findFirstUncoveredRange(hybridMinSdk, hybridMaxSdk, v32EntryIntervals);
-            if (gap != null) {
-                result.addError(
-                        Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
-                        V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
-                        gap[0],
-                        gap[1]);
-                return;
+            // On released builds, V4.2 extension entries are parsed on SDK >= 38; on development
+            // builds, Android D dev builds report SDK_INT == 37 with a non-REL codename.
+            if (v32SignerRel != null) {
+                int relMin =
+                        Math.max(minSdkVersion, Math.max(AndroidSdkVersion.C + 1, v32SignerRel[0]));
+                int relMax = Math.min(maxSdkVersion, v32SignerRel[1]);
+                int[] relGap = findFirstUncoveredRange(relMin, relMax, v32EntryRelIntervals);
+                if (relGap != null) {
+                    result.addError(
+                            Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            relGap[0],
+                            relGap[1]);
+                    return;
+                }
+                int supRelMin = Math.max(minSdkVersion, v32SignerRel[0]);
+                if (supRelMin <= relMax) {
+                    v32CoveredRel.add(new int[] {supRelMin, relMax});
+                }
             }
-            int hybridReleasedMinSdk =
-                    Math.max(
-                            minSdkVersion,
-                            Math.max(MIN_SDK_WITH_V32_SUPPORT, pqcMinReleasedSdk));
-            if (hybridReleasedMinSdk <= hybridMaxSdk) {
-                v32CoveredIntervals.add(new int[] {hybridReleasedMinSdk, hybridMaxSdk});
+            if (v32SignerDev != null) {
+                int devMin =
+                        Math.max(minSdkVersion, Math.max(AndroidSdkVersion.C, v32SignerDev[0]));
+                int devMax = Math.min(maxSdkVersion, v32SignerDev[1]);
+                int[] devGap = findFirstUncoveredRange(devMin, devMax, v32EntryDevIntervals);
+                if (devGap != null) {
+                    result.addError(
+                            Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
+                            V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            devGap[0],
+                            devGap[1]);
+                    return;
+                }
+                int supDevMin = Math.max(minSdkVersion, v32SignerDev[0]);
+                if (supDevMin <= devMax) {
+                    v32CoveredDev.add(new int[] {supDevMin, devMax});
+                }
             }
         } else {
             for (Result.V42EntryInfo entry : v42Entries) {
@@ -1452,13 +1480,16 @@ public class ApkVerifier {
                     return;
                 }
                 Result.V4SchemeSignerInfo v4EntrySigner = entry.getSigners().get(0);
+                int[] entryRel = effectiveEntryRange(entry, /* isRelease= */ true);
+                int[] entryDev = effectiveEntryRange(entry, /* isRelease= */ false);
                 List<Result.V3SchemeSignerInfo> matchedV31List = new ArrayList<>();
                 for (Result.V3SchemeSignerInfo v31Signer : v31Signers) {
-                    int overlapMin =
-                            Math.max(entry.getMinSdkVersion(), v31Signer.getMinSdkVersion());
-                    int overlapMax =
-                            Math.min(entry.getMaxSdkVersion(), v31Signer.getMaxSdkVersion());
-                    if (overlapMin <= overlapMax) {
+                    int[] signerRel =
+                            effectiveSignerRange(
+                                    v31Signer, MIN_SDK_WITH_V31_SUPPORT, /* isRelease= */ true);
+                    int[] signerDev = effectiveV31SignerRangeOnDev(v31Signer, v31Signers);
+                    if (intersectRanges(entryRel, signerRel) != null
+                            || intersectRanges(entryDev, signerDev) != null) {
                         matchedV31List.add(v31Signer);
                     }
                 }
@@ -1478,12 +1509,16 @@ public class ApkVerifier {
                         entriesByV31Signer
                                 .computeIfAbsent(matchedV31, k -> new ArrayList<>())
                                 .add(entry);
-                        int overlapMin =
-                                Math.max(entry.getMinSdkVersion(), matchedV31.getMinSdkVersion());
-                        int overlapMax =
-                                Math.min(entry.getMaxSdkVersion(), matchedV31.getMaxSdkVersion());
+                        int[] signerRel =
+                                effectiveSignerRange(
+                                        matchedV31,
+                                        MIN_SDK_WITH_V31_SUPPORT,
+                                        /* isRelease= */ true);
+                        int[] signerDev = effectiveV31SignerRangeOnDev(matchedV31, v31Signers);
+                        int[] relOverlap = intersectRanges(entryRel, signerRel);
+                        int[] devOverlap = intersectRanges(entryDev, signerDev);
                         if (overlapsV42CheckedWindow(
-                                overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+                                relOverlap, devOverlap, minSdkVersion, maxSdkVersion)) {
                             hasMatchedV42Entry = true;
                         }
                     }
@@ -1543,47 +1578,58 @@ public class ApkVerifier {
                 if (v31Signer == v41CoveredSigner) {
                     continue;
                 }
-                List<int[]> coveredIntervals = new ArrayList<>(v32CoveredIntervals);
+                List<int[]> coveredRel = new ArrayList<>(v32CoveredRel);
+                List<int[]> coveredDev = new ArrayList<>(v32CoveredDev);
                 List<Result.V42EntryInfo> signerEntries = entriesByV31Signer.get(v31Signer);
                 if (signerEntries != null) {
                     for (Result.V42EntryInfo entry : signerEntries) {
-                        // Devices running SDK <= 37 (AndroidSdkVersion.C) do not read the V4.2
-                        // extension region, so a 0x1b93ad61 extension entry only covers SDK >= 38.
-                        int effEntryMin =
-                                Math.max(AndroidSdkVersion.C + 1, entry.getMinSdkVersion());
-                        if (effEntryMin <= entry.getMaxSdkVersion()) {
-                            coveredIntervals.add(new int[] {effEntryMin, entry.getMaxSdkVersion()});
+                        int[] entryRel = effectiveEntryRange(entry, /* isRelease= */ true);
+                        if (entryRel != null) {
+                            coveredRel.add(entryRel);
+                        }
+                        int[] entryDev = effectiveEntryRange(entry, /* isRelease= */ false);
+                        if (entryDev != null) {
+                            coveredDev.add(entryDev);
                         }
                     }
                 }
-                // Only adjust +1 at the SDK 37 boundary (where 0x1b93ad61 entries are clamped to
-                // >= 38 while released SDK 37 falls back to V3.0). For encoded minSdkVersion >= 38,
-                // pre-bump dev devices at SDK_INT == minSdkVersion read V4.2 entries, so coverage
-                // must start at minSdkVersion itself.
-                int v31MinCoverageSdk =
-                        v31Signer.getMinSdkVersion()
-                                + (v31Signer.getSignerTargetsDevRelease()
-                                                && v31Signer.getMinSdkVersion()
-                                                        == AndroidSdkVersion.C
-                                        ? 1
-                                        : 0);
-                int v31MinSdk =
-                        Math.max(
-                                minSdkVersion,
-                                Math.max(MIN_SDK_WITH_V31_SUPPORT, v31MinCoverageSdk));
-                int v31MaxSdk = Math.min(maxSdkVersion, v31Signer.getMaxSdkVersion());
-                int[] gap = findFirstUncoveredRange(v31MinSdk, v31MaxSdk, coveredIntervals);
-                if (gap != null) {
-                    if (gap[0] <= AndroidSdkVersion.C && v41Signers.isEmpty()) {
-                        result.addError(Issue.V41_SIG_NEEDS_TWO_SIGNERS);
-                    } else {
-                        result.addError(
-                                Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
-                                V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
-                                gap[0],
-                                gap[1]);
+                int[] signerRel =
+                        effectiveSignerRange(
+                                v31Signer, MIN_SDK_WITH_V31_SUPPORT, /* isRelease= */ true);
+                if (signerRel != null) {
+                    int relMin = Math.max(minSdkVersion, signerRel[0]);
+                    int relMax = Math.min(maxSdkVersion, signerRel[1]);
+                    int[] relGap = findFirstUncoveredRange(relMin, relMax, coveredRel);
+                    if (relGap != null) {
+                        if (relGap[0] <= AndroidSdkVersion.C && v41Signers.isEmpty()) {
+                            result.addError(Issue.V41_SIG_NEEDS_TWO_SIGNERS);
+                        } else {
+                            result.addError(
+                                    Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
+                                    V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                                    relGap[0],
+                                    relGap[1]);
+                        }
+                        return;
                     }
-                    return;
+                }
+                int[] signerDev = effectiveV31SignerRangeOnDev(v31Signer, v31Signers);
+                if (signerDev != null) {
+                    int devMin = Math.max(minSdkVersion, signerDev[0]);
+                    int devMax = Math.min(maxSdkVersion, signerDev[1]);
+                    int[] devGap = findFirstUncoveredRange(devMin, devMax, coveredDev);
+                    if (devGap != null) {
+                        if (devGap[0] < AndroidSdkVersion.C && v41Signers.isEmpty()) {
+                            result.addError(Issue.V41_SIG_NEEDS_TWO_SIGNERS);
+                        } else {
+                            result.addError(
+                                    Issue.V42_SIG_MISSING_ENTRY_FOR_SIGNER,
+                                    V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                                    devGap[0],
+                                    devGap[1]);
+                        }
+                        return;
+                    }
                 }
             }
         } else {
@@ -1623,18 +1669,22 @@ public class ApkVerifier {
                 return;
             }
             Result.V4SchemeSignerInfo v4EntrySigner = entry.getSigners().get(0);
+            int[] entryRel = effectiveEntryRange(entry, /* isRelease= */ true);
+            int[] entryDev = effectiveEntryRange(entry, /* isRelease= */ false);
             boolean matchedAny = false;
             for (Result.V3SchemeSignerInfo v3Signer : result.getV3SchemeSigners()) {
-                int overlapMin = Math.max(entry.getMinSdkVersion(), v3Signer.getMinSdkVersion());
-                int overlapMax = Math.min(entry.getMaxSdkVersion(), v3Signer.getMaxSdkVersion());
-                if (overlapMin <= overlapMax) {
+                int[] v3Range =
+                        new int[] {v3Signer.getMinSdkVersion(), v3Signer.getMaxSdkVersion()};
+                int[] relOverlap = intersectRanges(entryRel, v3Range);
+                int[] devOverlap = intersectRanges(entryDev, v3Range);
+                if (relOverlap != null || devOverlap != null) {
                     matchedAny = true;
                     checkV4SingleSignerInfo(v3Signer, v4EntrySigner, result);
                     if (result.containsErrors()) {
                         return;
                     }
                     if (overlapsV42CheckedWindow(
-                            overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+                            relOverlap, devOverlap, minSdkVersion, maxSdkVersion)) {
                         hasMatchedV42Entry = true;
                     }
                 }
@@ -1670,9 +1720,12 @@ public class ApkVerifier {
                         1);
                 return;
             }
-            int overlapMin = Math.max(entry.getMinSdkVersion(), AndroidSdkVersion.N);
-            int overlapMax = entry.getMaxSdkVersion();
-            if (overlapMin > overlapMax) {
+            int[] v2Range = new int[] {AndroidSdkVersion.N, Integer.MAX_VALUE};
+            int[] relOverlap =
+                    intersectRanges(effectiveEntryRange(entry, /* isRelease= */ true), v2Range);
+            int[] devOverlap =
+                    intersectRanges(effectiveEntryRange(entry, /* isRelease= */ false), v2Range);
+            if (relOverlap == null && devOverlap == null) {
                 result.addWarning(
                         Issue.V42_SIG_UNMATCHED_ENTRY,
                         entry.getBlockId(),
@@ -1689,7 +1742,7 @@ public class ApkVerifier {
             if (result.containsErrors()) {
                 return;
             }
-            if (overlapsV42CheckedWindow(overlapMin, overlapMax, minSdkVersion, maxSdkVersion)) {
+            if (overlapsV42CheckedWindow(relOverlap, devOverlap, minSdkVersion, maxSdkVersion)) {
                 hasMatchedV42Entry = true;
             }
         }
@@ -1699,10 +1752,113 @@ public class ApkVerifier {
         }
     }
 
+    /**
+     * Returns the inclusive SDK range {@code [min, max]} on which {@code entry} is selectable by
+     * the platform on released or development builds, or {@code null} if it is never selectable.
+     *
+     * <p>V4.2 extension entries are parsed on released builds starting at SDK 38 and on pre-release
+     * development builds starting at encoded SDK 37; dev-flagged entries are skipped on released
+     * builds whose SDK equals {@code entry.getMinSdkVersion()}.
+     *
+     * @param isRelease whether to evaluate selection on released ({@code "REL"}) builds rather than
+     *     development builds
+     * @return the inclusive {@code [min, max]} SDK range, or {@code null} if empty
+     */
+    private static int[] effectiveEntryRange(Result.V42EntryInfo entry, boolean isRelease) {
+        if (entry.getEntryVersion() != V4ExtensionRegion.ENTRY_VERSION_1) {
+            return null;
+        }
+        int minSupportedSdk = isRelease ? AndroidSdkVersion.C + 1 : AndroidSdkVersion.C;
+        long entryMin = entry.getMinSdkVersion();
+        if (isRelease && entry.targetsDevRelease()) {
+            entryMin++;
+        }
+        long effMin = Math.max(minSupportedSdk, entryMin);
+        if (effMin > entry.getMaxSdkVersion()) {
+            return null;
+        }
+        return new int[] {(int) effMin, entry.getMaxSdkVersion()};
+    }
+
+    /**
+     * Returns the inclusive SDK range {@code [min, max]} on which a V3.x APK signer is selectable
+     * on released or development builds, or {@code null} if empty.
+     *
+     * @param isRelease whether to evaluate selection on released ({@code "REL"}) builds rather than
+     *     development builds
+     * @return the inclusive {@code [min, max]} SDK range, or {@code null} if empty
+     */
+    private static int[] effectiveSignerRange(
+            Result.V3SchemeSignerInfo signer, int schemeMinSdk, boolean isRelease) {
+        long signerMin = signer.getMinSdkVersion();
+        if (isRelease && signer.getSignerTargetsDevRelease()) {
+            signerMin++;
+        }
+        long effMin = Math.max(schemeMinSdk, signerMin);
+        if (effMin > signer.getMaxSdkVersion()) {
+            return null;
+        }
+        return new int[] {(int) effMin, signer.getMaxSdkVersion()};
+    }
+
+    /**
+     * Returns the inclusive SDK range on development builds for a V3.1 signer after subtracting any
+     * boundary SDK superseded by a development-release V3.1 signer in {@code allV31Signers}, or
+     * {@code null} if completely superseded.
+     */
+    private static int[] effectiveV31SignerRangeOnDev(
+            Result.V3SchemeSignerInfo signer, List<Result.V3SchemeSignerInfo> allV31Signers) {
+        int[] base = effectiveSignerRange(signer, MIN_SDK_WITH_V31_SUPPORT, /* isRelease= */ false);
+        if (base == null || signer.getSignerTargetsDevRelease()) {
+            return base;
+        }
+        int minSdk = base[0];
+        int maxSdk = base[1];
+        for (Result.V3SchemeSignerInfo other : allV31Signers) {
+            if (!other.getSignerTargetsDevRelease()) {
+                continue;
+            }
+            if (other.getMinSdkVersion() <= minSdk && other.getMaxSdkVersion() >= maxSdk) {
+                return null;
+            }
+            if (other.getMinSdkVersion() <= maxSdk && other.getMaxSdkVersion() >= maxSdk) {
+                maxSdk = other.getMinSdkVersion() - 1;
+            }
+        }
+        return minSdk <= maxSdk ? new int[] {minSdk, maxSdk} : null;
+    }
+
+    private static int[] intersectRanges(int[] a, int[] b) {
+        if (a == null || b == null) {
+            return null;
+        }
+        int start = Math.max(a[0], b[0]);
+        int end = Math.min(a[1], b[1]);
+        return start <= end ? new int[] {start, end} : null;
+    }
+
+    /**
+     * Returns {@code true} if the entry's released or development overlap falls within the
+     * verifier's checked platform window {@code [minSdkVersion, maxSdkVersion]} on builds that
+     * parse V4.2 extension entries (SDK &gt;= 38 on released builds or SDK &gt;= 37 on development
+     * builds).
+     *
+     * @param relOverlap the inclusive overlap on released builds, or {@code null} if none
+     * @param devOverlap the inclusive overlap on development builds, or {@code null} if none
+     */
     private static boolean overlapsV42CheckedWindow(
-            int overlapMin, int overlapMax, int minSdkVersion, int maxSdkVersion) {
-        int windowMin = Math.max(minSdkVersion, AndroidSdkVersion.C + 1);
-        return Math.max(windowMin, overlapMin) <= Math.min(maxSdkVersion, overlapMax);
+            int[] relOverlap, int[] devOverlap, int minSdkVersion, int maxSdkVersion) {
+        int relWindowMin = Math.max(minSdkVersion, AndroidSdkVersion.C + 1);
+        if (relOverlap != null
+                && Math.max(relWindowMin, relOverlap[0])
+                        <= Math.min(maxSdkVersion, relOverlap[1])) {
+            return true;
+        }
+        if (devOverlap != null) {
+            int devWindowMin = Math.max(minSdkVersion, AndroidSdkVersion.C);
+            return Math.max(devWindowMin, devOverlap[0]) <= Math.min(maxSdkVersion, devOverlap[1]);
+        }
+        return false;
     }
 
     private static void checkV4SingleSignerInfo(
@@ -3072,6 +3228,7 @@ public class ApkVerifier {
             private final int mMinSdkVersion;
             private final int mMaxSdkVersion;
             private final int mEntryVersion;
+            private final int mFlags;
             private final List<V4SchemeSignerInfo> mSigners;
 
             private V42EntryInfo(ApkSigningBlockUtils.Result.V42EntryInfo entry) {
@@ -3079,6 +3236,7 @@ public class ApkVerifier {
                 mMinSdkVersion = entry.minSdkVersion;
                 mMaxSdkVersion = entry.maxSdkVersion;
                 mEntryVersion = entry.entryVersion;
+                mFlags = entry.flags;
                 List<V4SchemeSignerInfo> signers = new ArrayList<>(entry.signers.size());
                 for (ApkSigningBlockUtils.Result.SignerInfo s : entry.signers) {
                     signers.add(new V4SchemeSignerInfo(s));
@@ -3104,6 +3262,26 @@ public class ApkVerifier {
             /** Returns the entry format version of this entry. */
             public int getEntryVersion() {
                 return mEntryVersion;
+            }
+
+            /**
+             * Returns the selection flags bitmask for this entry. Bit 0 ({@code 0x1}) indicates an
+             * entry targeting a platform release under development; unrecognized bits are ignored.
+             *
+             * @return the raw 32-bit selection flags bitmask
+             */
+            public int getFlags() {
+                return mFlags;
+            }
+
+            /**
+             * Returns whether this entry targets a platform release under development (bit 0 of
+             * {@link #getFlags()} is set).
+             *
+             * @return {@code true} if bit 0 ({@code 0x1}) is set, {@code false} otherwise
+             */
+            public boolean targetsDevRelease() {
+                return (mFlags & V4ExtensionRegion.ENTRY_FLAG_TARGETS_DEV_RELEASE) != 0;
             }
 
             /**

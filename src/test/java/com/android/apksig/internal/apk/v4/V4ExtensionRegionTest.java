@@ -18,6 +18,7 @@ package com.android.apksig.internal.apk.v4;
 
 import static com.android.apksig.internal.apk.v3.V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID;
 import static com.android.apksig.internal.apk.v3.V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID;
+import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.ENTRY_FLAG_TARGETS_DEV_RELEASE;
 import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.ENTRY_SELECTION_PREFIX_SIZE;
 import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.ENTRY_V1_PREFIX_SIZE;
 import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.ENTRY_VERSION_1;
@@ -29,6 +30,7 @@ import static com.android.apksig.internal.apk.v4.V4ExtensionRegion.MAX_EXTENSION
 import static com.android.apksig.internal.util.Resources.FIRST_RSA_2048_SIGNER_RESOURCE_NAME;
 import static com.android.apksig.internal.util.Resources.ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME;
 import static com.android.apksig.internal.util.Resources.SECOND_RSA_2048_SIGNER_RESOURCE_NAME;
+
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -82,10 +84,8 @@ import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 
 @RunWith(JUnit4.class)
 public class V4ExtensionRegionTest {
@@ -128,6 +128,17 @@ public class V4ExtensionRegionTest {
 
     private static byte[] buildRawEntryBytes(
             int entryVersion, int blockId, int minSdkVersion, int maxSdkVersion, byte[] body) {
+        return buildRawEntryBytes(
+                entryVersion, blockId, minSdkVersion, maxSdkVersion, /* flags= */ 0, body);
+    }
+
+    private static byte[] buildRawEntryBytes(
+            int entryVersion,
+            int blockId,
+            int minSdkVersion,
+            int maxSdkVersion,
+            int flags,
+            byte[] body) {
         int bodyLen = body != null ? body.length : 0;
         ByteBuffer buf =
                 ByteBuffer.allocate(ENTRY_SELECTION_PREFIX_SIZE + bodyLen)
@@ -136,6 +147,7 @@ public class V4ExtensionRegionTest {
         buf.putInt(blockId);
         buf.putInt(minSdkVersion);
         buf.putInt(maxSdkVersion);
+        buf.putInt(flags);
         if (bodyLen > 0) {
             buf.put(body);
         }
@@ -173,6 +185,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Arrays.asList(classical, pqc));
 
         byte[] regionBytes = V4ExtensionRegion.serialize(Collections.singletonList(entry));
@@ -196,18 +209,39 @@ public class V4ExtensionRegionTest {
         assertEquals(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, parsed.blockId);
         assertEquals(37, parsed.minSdkVersion);
         assertEquals(Integer.MAX_VALUE, parsed.maxSdkVersion);
+        assertEquals(0, parsed.flags);
+        assertFalse(parsed.targetsDevRelease());
         byte[] expectedPrefixBytes =
                 new byte[] {
-                    0x01, 0x00, 0x00, 0x00, // entry_version = 1
-                    (byte) 0x9f, (byte) 0xc8, (byte) 0xe1, 0x70, // block_id = 0x70e1c89f
-                    0x25, 0x00, 0x00, 0x00, // min_sdk_version = 37
-                    (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x7f, // max_sdk_version = INT_MAX
-                    0x02, 0x00, 0x00, 0x00, // signer_count = 2
+                    0x01,
+                    0x00,
+                    0x00,
+                    0x00, // entry_version = 1
+                    (byte) 0x9f,
+                    (byte) 0xc8,
+                    (byte) 0xe1,
+                    0x70, // block_id = 0x70e1c89f
+                    0x25,
+                    0x00,
+                    0x00,
+                    0x00, // min_sdk_version = 37
+                    (byte) 0xff,
+                    (byte) 0xff,
+                    (byte) 0xff,
+                    0x7f, // max_sdk_version = INT_MAX
+                    0x00,
+                    0x00,
+                    0x00,
+                    0x00, // flags = 0
+                    0x02,
+                    0x00,
+                    0x00,
+                    0x00, // signer_count = 2
                 };
         assertArrayEquals(expectedPrefixBytes, parsed.encodePrefix());
         assertArrayEquals(
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 2),
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, 2),
                 parsed.encodePrefix());
         assertArrayEquals(wireEntryPrefix, parsed.encodePrefix());
         assertEquals(2, parsed.signingInfos.size());
@@ -222,18 +256,21 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         35,
                         37,
+                        0,
                         Collections.singletonList(createSigningInfo(1, 0x0103)));
         EntryV1 e2 =
                 new EntryV1(
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         38,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(createSigningInfo(2, 0x0104)));
         EntryV1 e3 =
                 new EntryV1(
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Arrays.asList(createSigningInfo(3, 0x0103), createSigningInfo(4, 0x0901)));
 
         byte[] regionBytes = V4ExtensionRegion.serialize(Arrays.asList(e1, e2, e3));
@@ -274,6 +311,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(withAdditionalData));
 
         byte[] regionBytes = V4ExtensionRegion.serialize(Collections.singletonList(entry));
@@ -399,6 +437,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(createSigningInfo(1, 0x0103)));
         byte[] validRegion = V4ExtensionRegion.serialize(Collections.singletonList(validEntry));
         ByteBuffer gapBuf =
@@ -479,14 +518,14 @@ public class V4ExtensionRegionTest {
         assertTrue(negEntryLenRes.isAbsent());
         assertEquals(AbsentReason.ENTRY_OVERRUN, negEntryLenRes.absentReason);
 
-        // 5. ENTRY_TOO_SHORT (entry length < 16 bytes)
+        // 5. ENTRY_TOO_SHORT (entry length < 20 bytes)
         ByteBuffer shortEntryBuf =
-                ByteBuffer.allocate(baseIdsig.length + 4 + 15 + EXTENSION_TRAILER_SIZE)
+                ByteBuffer.allocate(baseIdsig.length + 4 + 19 + EXTENSION_TRAILER_SIZE)
                         .order(ByteOrder.LITTLE_ENDIAN);
         shortEntryBuf.put(baseIdsig);
-        shortEntryBuf.putInt(15);
-        shortEntryBuf.put(new byte[15]);
         shortEntryBuf.putInt(19);
+        shortEntryBuf.put(new byte[19]);
+        shortEntryBuf.putInt(23);
         shortEntryBuf.putLong(EXTENSION_REGION_MAGIC);
         ParseResult shortEntryRes =
                 V4ExtensionRegion.parse(
@@ -525,12 +564,14 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         35,
                         37,
+                        0,
                         Collections.singletonList(createSigningInfo(5, 0x0103)));
         EntryV1 v1Second =
                 new EntryV1(
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(createSigningInfo(6, 0x0104)));
         byte[] v1FirstRaw = serializeEntryV1Payload(v1First);
         byte[] v1SecondRaw = serializeEntryV1Payload(v1Second);
@@ -620,6 +661,7 @@ public class V4ExtensionRegionTest {
                             APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                             37 + i,
                             37 + i,
+                            0,
                             Collections.singletonList(createSigningInfo(i, 0x0103))));
         }
 
@@ -638,6 +680,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         200,
                         200,
+                        0,
                         Collections.singletonList(createSigningInfo(99, 0x0103))));
         try {
             V4ExtensionRegion.serialize(entries65);
@@ -677,6 +720,7 @@ public class V4ExtensionRegionTest {
             buf65.putInt(APK_SIGNATURE_SCHEME_V32_BLOCK_ID);
             buf65.putInt(37 + i);
             buf65.putInt(37 + i);
+            buf65.putInt(0); // flags = 0
         }
         buf65.putInt((int) entriesSize65);
         buf65.putLong(EXTENSION_REGION_MAGIC);
@@ -745,6 +789,7 @@ public class V4ExtensionRegionTest {
                             APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                             37 + i,
                             37 + i,
+                            0,
                             Collections.singletonList(largeSi)));
         }
         try {
@@ -773,7 +818,7 @@ public class V4ExtensionRegionTest {
         buf1.putInt(entryLen1);
         buf1.put(
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, 1));
         V4Signature.writeBytes(buf1, siWithTrailingByte);
         buf1.putInt(4 + entryLen1);
         buf1.putLong(EXTENSION_REGION_MAGIC);
@@ -796,7 +841,7 @@ public class V4ExtensionRegionTest {
         buf2.putInt(entryLen2);
         buf2.put(
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, 1));
         V4Signature.writeBytes(buf2, siBytes);
         buf2.put((byte) 0x00);
         buf2.putInt(4 + entryLen2);
@@ -821,7 +866,7 @@ public class V4ExtensionRegionTest {
         buf3.putInt(oversizedEntryLen);
         buf3.put(
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, 1));
         buf3.put(new byte[oversizedEntryLen - ENTRY_V1_PREFIX_SIZE]);
         buf3.putInt(4 + oversizedEntryLen);
         buf3.putLong(EXTENSION_REGION_MAGIC);
@@ -835,8 +880,8 @@ public class V4ExtensionRegionTest {
                     expected.getMessage().contains("exceeds maximum"));
         }
 
-        // 4. Version 1 entry of 16..19 bytes (passes Pass 1 >= 16 check, fails Pass 2 < 20 check).
-        for (int v1ShortLen : new int[] {16, 17, 18, 19}) {
+        // 4. Version 1 entry of 20..23 bytes (passes Pass 1 >= 20 check, fails Pass 2 < 24 check).
+        for (int v1ShortLen : new int[] {20, 21, 22, 23}) {
             ByteBuffer shortV1Buf =
                     ByteBuffer.allocate(baseIdsig.length + 4 + v1ShortLen + EXTENSION_TRAILER_SIZE)
                             .order(ByteOrder.LITTLE_ENDIAN);
@@ -846,6 +891,7 @@ public class V4ExtensionRegionTest {
             shortV1Buf.putInt(APK_SIGNATURE_SCHEME_V32_BLOCK_ID);
             shortV1Buf.putInt(37);
             shortV1Buf.putInt(Integer.MAX_VALUE);
+            shortV1Buf.putInt(0);
             shortV1Buf.put(new byte[v1ShortLen - ENTRY_SELECTION_PREFIX_SIZE]);
             shortV1Buf.putInt(4 + v1ShortLen);
             shortV1Buf.putLong(EXTENSION_REGION_MAGIC);
@@ -878,6 +924,7 @@ public class V4ExtensionRegionTest {
                             APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                             37,
                             Integer.MAX_VALUE,
+                            0,
                             badSignerCount));
             V4Signature.writeBytes(badCountBuf, siBytes);
             badCountBuf.putInt(4 + entryLenBadCount);
@@ -904,7 +951,8 @@ public class V4ExtensionRegionTest {
         minGtMaxBuf.put(baseIdsig);
         minGtMaxBuf.putInt(entryLenMinGtMax);
         minGtMaxBuf.put(
-                V4ExtensionRegion.buildV1PrefixBytes(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 39, 38, 1));
+                V4ExtensionRegion.buildV1PrefixBytes(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 39, 38, 0, 1));
         V4Signature.writeBytes(minGtMaxBuf, siBytes);
         minGtMaxBuf.putInt(4 + entryLenMinGtMax);
         minGtMaxBuf.putLong(EXTENSION_REGION_MAGIC);
@@ -926,12 +974,14 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         35,
                         38,
+                        0,
                         Collections.singletonList(createSigningInfo(11, 0x0103)));
         EntryV1 overlap2 =
                 new EntryV1(
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         38,
                         40,
+                        0,
                         Collections.singletonList(createSigningInfo(12, 0x0103)));
         byte[] overlapIdsig =
                 buildIdsigBytes(
@@ -962,6 +1012,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(createSigningInfo(1, 0x0103)));
         byte[] validRegion = V4ExtensionRegion.serialize(Collections.singletonList(validEntry));
 
@@ -1126,12 +1177,14 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         35,
                         38,
+                        0,
                         Collections.singletonList(createSigningInfo(1, 0x0103)));
         EntryV1 b =
                 new EntryV1(
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         38,
                         40,
+                        0,
                         Collections.singletonList(createSigningInfo(2, 0x0103)));
         try {
             V4ExtensionRegion.serialize(Arrays.asList(a, b));
@@ -1153,6 +1206,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(oversizedSi));
         try {
             V4ExtensionRegion.serialize(Collections.singletonList(oversizedEntry));
@@ -1179,6 +1233,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Arrays.asList(signingInfo, secondSigningInfo));
         long fileSize = 123456789L;
         byte[] entryPrefix = entry.encodePrefix();
@@ -1192,12 +1247,12 @@ public class V4ExtensionRegionTest {
         // Leading bytes equal the unchanged legacy getSignedData() output.
         assertArrayEquals(
                 legacySignedData, Arrays.copyOfRange(v42SignedData, 0, legacySignedData.length));
-        // Leading int32 still equals legacySignedData.length (v42SignedData.length - 20).
+        // Leading int32 still equals legacySignedData.length (v42SignedData.length - 24).
         int leadingLength =
                 ByteBuffer.wrap(v42SignedData, 0, 4).order(ByteOrder.LITTLE_ENDIAN).getInt();
         assertEquals(legacySignedData.length, leadingLength);
         assertEquals(v42SignedData.length - ENTRY_V1_PREFIX_SIZE, leadingLength);
-        // Trailing 20 bytes equal the entry's encoded prefix.
+        // Trailing 24 bytes equal the entry's encoded prefix.
         assertArrayEquals(
                 entryPrefix,
                 Arrays.copyOfRange(
@@ -1205,8 +1260,8 @@ public class V4ExtensionRegionTest {
                         v42SignedData.length - ENTRY_V1_PREFIX_SIZE,
                         v42SignedData.length));
 
-        // Reject null, empty, and 16-byte (missing signer_count) prefixes.
-        for (byte[] badPrefix : new byte[][] {null, new byte[0], new byte[16], new byte[19]}) {
+        // Reject null, empty, and < 24-byte (missing signer_count) prefixes.
+        for (byte[] badPrefix : new byte[][] {null, new byte[0], new byte[20], new byte[23]}) {
             try {
                 V4Signature.getSignedDataV42(fileSize, hashingInfo, signingInfo, badPrefix);
                 fail("Expected IllegalArgumentException for invalid entryPrefix");
@@ -1214,8 +1269,8 @@ public class V4ExtensionRegionTest {
             }
         }
 
-        // Future entry versions may pass a longer (> 20-byte) prefix.
-        byte[] longerPrefix = new byte[24];
+        // Future entry versions may pass a longer (> 24-byte) prefix.
+        byte[] longerPrefix = new byte[28];
         Arrays.fill(longerPrefix, (byte) 0x7E);
         byte[] longerSignedData =
                 V4Signature.getSignedDataV42(fileSize, hashingInfo, signingInfo, longerPrefix);
@@ -1387,7 +1442,7 @@ public class V4ExtensionRegionTest {
 
         // 5. EntryV1 constructor invariants.
         try {
-            new EntryV1(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, null);
+            new EntryV1(APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, null);
             fail("Expected IllegalArgumentException when signingInfos is null for EntryV1");
         } catch (IllegalArgumentException expected) {
             assertTrue(
@@ -1400,6 +1455,7 @@ public class V4ExtensionRegionTest {
                     APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                     37,
                     Integer.MAX_VALUE,
+                    0,
                     Collections.emptyList());
             fail("Expected IllegalArgumentException when signingInfos is empty for EntryV1");
         } catch (IllegalArgumentException expected) {
@@ -1413,6 +1469,7 @@ public class V4ExtensionRegionTest {
                     APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                     39,
                     38,
+                    0,
                     Collections.singletonList(originalSi));
             fail("Expected IllegalArgumentException when minSdkVersion > maxSdkVersion");
         } catch (IllegalArgumentException expected) {
@@ -1426,6 +1483,7 @@ public class V4ExtensionRegionTest {
                     APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                     37,
                     Integer.MAX_VALUE,
+                    0,
                     Collections.singletonList(null));
             fail("Expected IllegalArgumentException when signingInfos contains null for EntryV1");
         } catch (IllegalArgumentException expected) {
@@ -1724,6 +1782,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Arrays.asList(
                                 createSigningInfo(10, 0x0103), createSigningInfo(20, 0x0c01)));
         byte[] extensionRegion = V4ExtensionRegion.serialize(Collections.singletonList(entry));
@@ -1850,12 +1909,13 @@ public class V4ExtensionRegionTest {
         assertTrue(placeholderParseResult.entries.get(0) instanceof EntryV1);
 
         // Literal golden hex vector for a minimal tree-elided stream (81-byte placeholder header +
-        // 4-byte zero tree length + 64-byte 1-entry extension region = 149 bytes).
+        // 4-byte zero tree length + 68-byte 1-entry extension region = 153 bytes).
         EntryV1 minimalEntry =
                 new EntryV1(
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(V4Signature.SigningInfo.placeholder()));
         ByteArrayOutputStream minimalTreeElided = new ByteArrayOutputStream();
         V4SchemeSigner.writeTreeElided(
@@ -1875,16 +1935,17 @@ public class V4ExtensionRegionTest {
                         + "000000000000000000000000000000000000000000000000" // placeholder
                         // 4-byte elided verity_tree length = 0:
                         + "00000000"
-                        // 64-byte V4.2 extension region (1 entry + 12-byte trailer):
-                        + "30000000" // entry #1 size = 48
+                        // 68-byte V4.2 extension region (1 entry + 12-byte trailer):
+                        + "34000000" // entry #1 size = 52
                         + "01000000" // entry_version = 1
                         + "9fc8e170" // block_id = 0x70e1c89f (LE)
                         + "25000000" // min_sdk_version = 37
                         + "ffffff7f" // max_sdk_version = Integer.MAX_VALUE
+                        + "00000000" // flags = 0
                         + "01000000" // signer_count = 1
                         + "18000000" // SigningInfo #1 size = 24
                         + "000000000000000000000000000000000000000000000000" // SigningInfo #1
-                        + "34000000" // trailer entries_size = 52 (uint32 LE)
+                        + "38000000" // trailer entries_size = 56 (uint32 LE)
                         + "5634534947455854"; // trailer magic "V4SIGEXT"
         StringBuilder actualHex = new StringBuilder();
         for (byte b : minimalTreeElided.toByteArray()) {
@@ -2189,7 +2250,7 @@ public class V4ExtensionRegionTest {
 
         byte[] entryPrefix =
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, 38, 2);
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, 38, 0, 2);
         V4Signature.SigningInfo entrySi1 =
                 signRsaSigningInfo(
                         FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
@@ -2209,10 +2270,11 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         38,
+                        0,
                         Arrays.asList(entrySi1, entrySi2));
         byte[] afterPrefix =
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID, 38, Integer.MAX_VALUE, 1);
+                        APK_SIGNATURE_SCHEME_V31_BLOCK_ID, 38, Integer.MAX_VALUE, 0, 1);
         V4Signature.SigningInfo afterSi =
                 signRsaSigningInfo(
                         SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
@@ -2225,6 +2287,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         38,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(afterSi));
         byte[] unsupportedRaw =
                 buildRawEntryBytes(
@@ -2350,13 +2413,13 @@ public class V4ExtensionRegionTest {
 
         // 5. ENTRY_TOO_SHORT
         ByteBuffer shortEntryBuf =
-                ByteBuffer.allocate(baseIdsig.length + 4 + 15 + EXTENSION_TRAILER_SIZE)
+                ByteBuffer.allocate(baseIdsig.length + 4 + 19 + EXTENSION_TRAILER_SIZE)
                         .order(ByteOrder.LITTLE_ENDIAN);
         shortEntryBuf
                 .put(baseIdsig)
-                .putInt(15)
-                .put(new byte[15])
                 .putInt(19)
+                .put(new byte[19])
+                .putInt(23)
                 .putLong(EXTENSION_REGION_MAGIC);
 
         // 6. TOO_MANY_ENTRIES (65 entries)
@@ -2373,7 +2436,8 @@ public class V4ExtensionRegionTest {
                     .putInt(2)
                     .putInt(APK_SIGNATURE_SCHEME_V32_BLOCK_ID)
                     .putInt(37 + i)
-                    .putInt(37 + i);
+                    .putInt(37 + i)
+                    .putInt(0);
         }
         tooManyBuf.putInt((int) entriesSize65).putLong(EXTENSION_REGION_MAGIC);
 
@@ -2445,7 +2509,7 @@ public class V4ExtensionRegionTest {
 
         byte[] origPrefix =
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, 40, 1);
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, 40, 0, 1);
         V4Signature.SigningInfo validEntrySi =
                 signRsaSigningInfo(
                         SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
@@ -2470,6 +2534,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         40,
+                        0,
                         Collections.singletonList(corruptedSi));
 
         // 2. Tampered block_id after signing.
@@ -2478,6 +2543,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
                         37,
                         40,
+                        0,
                         Collections.singletonList(validEntrySi));
 
         // 3. Tampered min_sdk_version after signing.
@@ -2486,6 +2552,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         38,
                         40,
+                        0,
                         Collections.singletonList(validEntrySi));
 
         // 4. Tampered max_sdk_version after signing.
@@ -2494,12 +2561,13 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         41,
+                        0,
                         Collections.singletonList(validEntrySi));
 
         // 5. Tampered signer_count after signing (signed with signer_count=2, serialized with 1).
         byte[] wrongCountPrefix =
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, 40, 2);
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, 40, 0, 2);
         V4Signature.SigningInfo wrongCountSi =
                 signRsaSigningInfo(
                         SECOND_RSA_2048_SIGNER_RESOURCE_NAME,
@@ -2512,6 +2580,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         40,
+                        0,
                         Collections.singletonList(wrongCountSi));
 
         // 6. Tampered entry_version after signing (signed with entry_version=2, serialized with 1).
@@ -2529,6 +2598,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         40,
+                        0,
                         Collections.singletonList(wrongVersionSi));
 
         // 7. Legacy signature pasted directly into an extension entry.
@@ -2537,7 +2607,24 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         40,
+                        0,
                         Collections.singletonList(legacyDefault));
+
+        // 7a. Tampered flags after signing (known bit 0 or unknown bit 1 flipped).
+        EntryV1 tamperedDevFlagEntry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        40,
+                        ENTRY_FLAG_TARGETS_DEV_RELEASE,
+                        Collections.singletonList(validEntrySi));
+        EntryV1 tamperedUnknownFlagEntry =
+                new EntryV1(
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        37,
+                        40,
+                        0x2,
+                        Collections.singletonList(validEntrySi));
 
         EntryV1[] invalidEntries =
                 new EntryV1[] {
@@ -2547,7 +2634,9 @@ public class V4ExtensionRegionTest {
                     tamperedMaxSdkEntry,
                     tamperedSignerCountEntry,
                     tamperedEntryVersionEntry,
-                    replayedLegacyEntry
+                    replayedLegacyEntry,
+                    tamperedDevFlagEntry,
+                    tamperedUnknownFlagEntry
                 };
 
         for (int i = 0; i < invalidEntries.length; i++) {
@@ -2576,6 +2665,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         40,
+                        0,
                         Collections.singletonList(validEntrySi));
         byte[] relabeledRegion =
                 V4ExtensionRegion.serialize(Collections.singletonList(validV1Entry));
@@ -2637,6 +2727,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         40,
+                        0,
                         Collections.singletonList(mismatchPubKeySi));
         File mismatchPubKeyFile =
                 writeTempIdsigFile(
@@ -2688,7 +2779,7 @@ public class V4ExtensionRegionTest {
 
         byte[] entryPrefix =
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 38, Integer.MAX_VALUE, 1);
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 38, Integer.MAX_VALUE, 0, 1);
         byte[] additionalData = new byte[] {0x0a, 0x0b, 0x0c, 0x0d};
         V4Signature.SigningInfo signedWithAdditionalData =
                 signRsaSigningInfo(
@@ -2703,6 +2794,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         38,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(signedWithAdditionalData));
         File validIdsigFile =
                 writeTempIdsigFile(
@@ -2737,6 +2829,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         38,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(tamperedSi));
         File tamperedIdsigFile =
                 writeTempIdsigFile(
@@ -2792,7 +2885,7 @@ public class V4ExtensionRegionTest {
                 .putInt(entryLen1)
                 .put(
                         V4ExtensionRegion.buildV1PrefixBytes(
-                                APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+                                APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, 1));
         V4Signature.writeBytes(buf1, siWithTrailing);
         buf1.putInt(4 + entryLen1).putLong(EXTENSION_REGION_MAGIC);
 
@@ -2805,7 +2898,7 @@ public class V4ExtensionRegionTest {
                 .putInt(entryLen2)
                 .put(
                         V4ExtensionRegion.buildV1PrefixBytes(
-                                APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1));
+                                APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, 1));
         V4Signature.writeBytes(buf2, siBytes);
         buf2.put((byte) 0x00).putInt(4 + entryLen2).putLong(EXTENSION_REGION_MAGIC);
 
@@ -2846,7 +2939,7 @@ public class V4ExtensionRegionTest {
                                 .toByteArray());
         byte[] entryPrefix =
                 V4ExtensionRegion.buildV1PrefixBytes(
-                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 1);
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, 0, 1);
         V4Signature.SigningInfo entrySi =
                 signRsaSigningInfo(
                         FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
@@ -2859,6 +2952,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(entrySi));
         byte[] region = V4ExtensionRegion.serialize(Collections.singletonList(entry));
         File validPlaceholderFile =
@@ -2960,6 +3054,7 @@ public class V4ExtensionRegionTest {
                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                         37,
                         Integer.MAX_VALUE,
+                        0,
                         Collections.singletonList(V4Signature.SigningInfo.placeholder()));
         File placeholderInEntryFile =
                 writeTempIdsigFile(
@@ -3070,6 +3165,7 @@ public class V4ExtensionRegionTest {
                                                         APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                                                         37,
                                                         Integer.MAX_VALUE,
+                                                        0,
                                                         Collections.singletonList(
                                                                 wrongRootEntrySi))))));
         try {
@@ -3364,7 +3460,7 @@ public class V4ExtensionRegionTest {
             // 3. ML-DSA signer in a V4.2 extension entry still verifies cleanly.
             byte[] entryPrefix =
                     V4ExtensionRegion.buildV1PrefixBytes(
-                            APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 38, Integer.MAX_VALUE, 1);
+                            APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 38, Integer.MAX_VALUE, 0, 1);
             V4Signature.SigningInfo mlDsaEntrySi =
                     signMlDsaSigningInfo(
                             ML_DSA_65_CONSCRYPT_SIGNER_RESOURCE_NAME,
@@ -3377,6 +3473,7 @@ public class V4ExtensionRegionTest {
                             APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
                             38,
                             Integer.MAX_VALUE,
+                            0,
                             Collections.singletonList(mlDsaEntrySi));
             V4Signature placeholderSig =
                     new V4Signature(
@@ -3437,5 +3534,127 @@ public class V4ExtensionRegionTest {
         byte[] sigBytes = sig.sign();
         return new V4Signature.SigningInfo(
                 apkDigest, certBytes, new byte[0], pubKeyBytes, algId, sigBytes);
+    }
+
+    @Test
+    public void testFlags_roundTripPrefixLayoutAndUnknownBitsAccepted() throws Exception {
+        int[] flagValues = new int[] {0, ENTRY_FLAG_TARGETS_DEV_RELEASE, 0x2, 0x3, 0x80000000};
+        List<EntryV1> entries = new ArrayList<>(flagValues.length);
+        for (int i = 0; i < flagValues.length; i++) {
+            entries.add(
+                    new EntryV1(
+                            APK_SIGNATURE_SCHEME_V31_BLOCK_ID,
+                            37 + i,
+                            37 + i,
+                            flagValues[i],
+                            Collections.singletonList(createSigningInfo(i + 1, 0x0103))));
+        }
+
+        byte[] regionBytes = V4ExtensionRegion.serialize(entries);
+        byte[] idsigBytes = buildIdsigBytes(createLegacyV4Signature(), new byte[0], regionBytes);
+        DataSource ds = DataSources.asDataSource(ByteBuffer.wrap(idsigBytes));
+        ParseResult result = V4ExtensionRegion.parse(ds, V4Signature.readFrom(ds).getSecond());
+
+        assertTrue(result.isPresent());
+        assertEquals(flagValues.length, result.entries.size());
+        for (int i = 0; i < flagValues.length; i++) {
+            assertTrue(result.entries.get(i) instanceof EntryV1);
+            EntryV1 parsed = (EntryV1) result.entries.get(i);
+            assertEquals(flagValues[i], parsed.flags);
+            assertEquals(
+                    (flagValues[i] & ENTRY_FLAG_TARGETS_DEV_RELEASE) != 0,
+                    parsed.targetsDevRelease());
+            byte[] prefix = parsed.encodePrefix();
+            assertEquals(ENTRY_V1_PREFIX_SIZE, prefix.length);
+            ByteBuffer prefixBuf = ByteBuffer.wrap(prefix).order(ByteOrder.LITTLE_ENDIAN);
+            assertEquals(ENTRY_VERSION_1, prefixBuf.getInt(0));
+            assertEquals(APK_SIGNATURE_SCHEME_V31_BLOCK_ID, prefixBuf.getInt(4));
+            assertEquals(37 + i, prefixBuf.getInt(8));
+            assertEquals(37 + i, prefixBuf.getInt(12));
+            assertEquals(flagValues[i], prefixBuf.getInt(16));
+            assertEquals(1, prefixBuf.getInt(20));
+        }
+
+        // Unsupported entry_version preserves flags from the 20-byte selection prefix.
+        byte[] rawUnsupported =
+                buildRawEntryBytes(
+                        2,
+                        APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                        40,
+                        Integer.MAX_VALUE,
+                        0x3,
+                        new byte[0]);
+        byte[] unsupportedIdsig =
+                buildIdsigBytes(
+                        createLegacyV4Signature(),
+                        new byte[0],
+                        buildRawRegionBytes(Collections.singletonList(rawUnsupported)));
+        DataSource unsupportedDs = DataSources.asDataSource(ByteBuffer.wrap(unsupportedIdsig));
+        ParseResult unsupportedRes =
+                V4ExtensionRegion.parse(
+                        unsupportedDs, V4Signature.readFrom(unsupportedDs).getSecond());
+        assertTrue(unsupportedRes.isPresent());
+        assertEquals(1, unsupportedRes.entries.size());
+        assertTrue(unsupportedRes.entries.get(0) instanceof UnsupportedEntry);
+        assertEquals(0x3, unsupportedRes.entries.get(0).flags);
+        assertTrue(unsupportedRes.entries.get(0).targetsDevRelease());
+    }
+
+    @Test
+    public void testV4SchemeVerifier_unknownFlagBitsVerifiedAndPreserved() throws Exception {
+        DataSource apk = Resources.toDataSource(ApkVerifierTest.class, "v3-only-with-stamp.apk");
+        ApkSigningBlockUtils.VerityTreeAndDigest verity =
+                ApkSigningBlockUtils.computeChunkVerityTreeAndDigest(
+                        RunnablesExecutor.SINGLE_THREADED, apk, null);
+        V4Signature.HashingInfo hashingInfo =
+                new V4Signature.HashingInfo(
+                        V4Signature.HASHING_ALGORITHM_SHA256,
+                        V4Signature.LOG2_BLOCK_SIZE_4096_BYTES,
+                        new byte[0],
+                        verity.rootHash);
+        byte[] digest = new byte[32];
+        V4Signature placeholderSig =
+                new V4Signature(
+                        V4Signature.CURRENT_VERSION,
+                        hashingInfo.toByteArray(),
+                        new V4Signature.SigningInfos(V4Signature.SigningInfo.placeholder())
+                                .toByteArray());
+
+        for (int flags : new int[] {ENTRY_FLAG_TARGETS_DEV_RELEASE, 0x2, 0x3}) {
+            byte[] prefix =
+                    V4ExtensionRegion.buildV1PrefixBytes(
+                            APK_SIGNATURE_SCHEME_V32_BLOCK_ID, 37, Integer.MAX_VALUE, flags, 1);
+            V4Signature.SigningInfo si =
+                    signRsaSigningInfo(
+                            FIRST_RSA_2048_SIGNER_RESOURCE_NAME,
+                            apk.size(),
+                            hashingInfo,
+                            digest,
+                            prefix);
+            EntryV1 entry =
+                    new EntryV1(
+                            APK_SIGNATURE_SCHEME_V32_BLOCK_ID,
+                            37,
+                            Integer.MAX_VALUE,
+                            flags,
+                            Collections.singletonList(si));
+            File idsigFile =
+                    writeTempIdsigFile(
+                            buildIdsigBytes(
+                                    placeholderSig,
+                                    new byte[0],
+                                    V4ExtensionRegion.serialize(Collections.singletonList(entry))));
+            try {
+                ApkSigningBlockUtils.Result result = V4SchemeVerifier.verify(apk, idsigFile);
+                assertFalse("flags=" + flags, result.containsErrors());
+                assertTrue("flags=" + flags, result.verified);
+                assertTrue("flags=" + flags, result.getWarnings().isEmpty());
+                assertEquals(1, result.v42Entries.size());
+                assertEquals(flags, result.v42Entries.get(0).flags);
+                assertEquals(1, result.v42Entries.get(0).signers.size());
+            } finally {
+                idsigFile.delete();
+            }
+        }
     }
 }

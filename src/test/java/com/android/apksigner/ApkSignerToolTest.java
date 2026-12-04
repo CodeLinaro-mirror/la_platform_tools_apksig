@@ -180,7 +180,7 @@ public class ApkSignerToolTest {
         assertTrue(
                 verifyVerbose.stdout.contains(
                         "v4.2 entry: blockId=0x70e1c89f, version=1, minSdkVersion=37,"
-                                + " maxSdkVersion=2147483647"));
+                                + " maxSdkVersion=2147483647, flags=0x0"));
         assertTrue(verifyVerbose.stdout.contains("WARNING:"));
 
         CliResult verifyWerr =
@@ -191,6 +191,55 @@ public class ApkSignerToolTest {
                         outputApk.getPath());
         assertEquals(1, verifyWerr.exitCode);
         assertTrue(verifyWerr.stderr.contains("WARNING:"));
+
+        // Also verify verbose output reports TARGETS_DEV_RELEASE when targeting DEV_RELEASE.
+        File devApk = new File(mTemporaryFolder.getRoot(), "hybrid-dev.apk");
+        File devIdsig = new File(devApk.getCanonicalPath() + ".idsig");
+        captureSign(
+                "--v1-signing-enabled",
+                "true",
+                "--v2-signing-enabled",
+                "true",
+                "--v3-signing-enabled",
+                "true",
+                "--v4-signing-enabled",
+                "true",
+                "--hybrid-min-sdk-version",
+                String.valueOf(V3SchemeConstants.DEV_RELEASE),
+                "--key",
+                origKey.getPath(),
+                "--cert",
+                origCert.getPath(),
+                "--next-signer",
+                "--key",
+                classicalKey.getPath(),
+                "--cert",
+                classicalCert.getPath(),
+                "--signer-lineage",
+                classicalLineage.getPath(),
+                "--hybrid-signer-role",
+                "classical",
+                "--next-signer",
+                "--key",
+                pqcKey.getPath(),
+                "--cert",
+                pqcCert.getPath(),
+                "--signer-lineage",
+                pqcLineage.getPath(),
+                "--hybrid-signer-role",
+                "pqc",
+                "--out",
+                devApk.getPath(),
+                inputApk.getPath());
+        CliResult devVerify =
+                captureVerify("-v", "--v4-signature-file", devIdsig.getPath(), devApk.getPath());
+        assertEquals("Verify stderr: " + devVerify.stderr, 0, devVerify.exitCode);
+        assertTrue(
+                "Expected TARGETS_DEV_RELEASE flag in stdout, got: " + devVerify.stdout,
+                devVerify.stdout.contains(
+                        "v4.2 entry: blockId=0x70e1c89f, version=1, minSdkVersion="
+                                + V3SchemeConstants.PROD_RELEASE
+                                + ", maxSdkVersion=2147483647, flags=0x1 (TARGETS_DEV_RELEASE)"));
     }
 
     @Test
@@ -293,6 +342,7 @@ public class ApkSignerToolTest {
                             V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID,
                             AndroidSdkVersion.P,
                             Integer.MAX_VALUE,
+                            0,
                             Collections.singletonList(badInfo));
             File badIdsig = mTemporaryFolder.newFile("bad.idsig");
             try (FileOutputStream out = new FileOutputStream(badIdsig)) {
@@ -312,14 +362,14 @@ public class ApkSignerToolTest {
             assertTrue(
                     badVerify.stderr.contains(
                             "ERROR: APK Signature Scheme v4.2 entry (blockId=0xf05368c0,"
-                                    + " version=1, minSdkVersion=28, maxSdkVersion=2147483647)"
-                                    + " signer #1:"));
+                                    + " version=1, minSdkVersion=28, maxSdkVersion=2147483647,"
+                                    + " flags=0x0) signer #1:"));
         }
     }
 
     private static byte[] wrapUnsupportedEntry(
             int blockId, int entryVersion, int minSdkVersion, int maxSdkVersion) {
-        int payloadLen = 16;
+        int payloadLen = V4ExtensionRegion.ENTRY_SELECTION_PREFIX_SIZE;
         int entryLen = 4 + payloadLen;
         ByteBuffer buf =
                 ByteBuffer.allocate(entryLen + V4ExtensionRegion.EXTENSION_TRAILER_SIZE)
@@ -329,6 +379,7 @@ public class ApkSignerToolTest {
         buf.putInt(blockId);
         buf.putInt(minSdkVersion);
         buf.putInt(maxSdkVersion);
+        buf.putInt(0);
         buf.putInt(entryLen);
         buf.putLong(V4ExtensionRegion.EXTENSION_REGION_MAGIC);
         return buf.array();

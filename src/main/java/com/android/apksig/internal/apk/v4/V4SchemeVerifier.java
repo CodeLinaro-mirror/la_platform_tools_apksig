@@ -209,6 +209,7 @@ public abstract class V4SchemeVerifier {
                                         entry.minSdkVersion,
                                         entry.maxSdkVersion,
                                         entry.entryVersion,
+                                        entry.flags,
                                         Collections.emptyList()));
                         continue;
                     }
@@ -238,6 +239,7 @@ public abstract class V4SchemeVerifier {
                                     v1Entry.minSdkVersion,
                                     v1Entry.maxSdkVersion,
                                     v1Entry.entryVersion,
+                                    v1Entry.flags,
                                     entrySigners));
                     if (result.containsErrors()) {
                         return result;
