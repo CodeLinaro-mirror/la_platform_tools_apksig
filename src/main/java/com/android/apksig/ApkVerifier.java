@@ -1230,9 +1230,7 @@ public class ApkVerifier {
         }
 
         if (!result.isVerifiedUsingV3Scheme() && !result.isVerifiedUsingV2Scheme()) {
-            if (isDefaultSlotActive) {
-                result.addError(Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
-            }
+            result.addError(Issue.V4_SIG_V2_V3_SIGNERS_MISMATCH);
             return;
         }
 
