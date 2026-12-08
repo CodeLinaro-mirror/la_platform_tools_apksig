@@ -1388,7 +1388,15 @@ public class ApkSigningBlockUtils {
 
     public static class Result extends ApkSigResult {
         public SigningCertificateLineage signingCertificateLineage = null;
+        public boolean isDefaultSignerPlaceholder = false;
         public final List<Result.SignerInfo> signers = new ArrayList<>();
+
+        /**
+         * Parsed V4.2 extension entries in file order, including skipped entries with unsupported
+         * {@code entry_version} values (recorded with an empty {@link V42EntryInfo#signers} list
+         * alongside a {@link ApkVerifier.Issue#V42_SIG_UNSUPPORTED_ENTRY_VERSION} warning).
+         */
+        public final List<Result.V42EntryInfo> v42Entries = new ArrayList<>();
         private final List<ApkVerifier.IssueWithParams> mWarnings = new ArrayList<>();
         private final List<ApkVerifier.IssueWithParams> mErrors = new ArrayList<>();
 
@@ -1407,6 +1415,13 @@ public class ApkSigningBlockUtils {
                     }
                 }
             }
+            if (!v42Entries.isEmpty()) {
+                for (Result.V42EntryInfo entry : v42Entries) {
+                    if (entry.containsErrors()) {
+                        return true;
+                    }
+                }
+            }
             return false;
         }
 
@@ -1417,6 +1432,13 @@ public class ApkSigningBlockUtils {
             if (!signers.isEmpty()) {
                 for (Result.SignerInfo signer : signers) {
                     if (signer.containsWarnings()) {
+                        return true;
+                    }
+                }
+            }
+            if (!v42Entries.isEmpty()) {
+                for (Result.V42EntryInfo entry : v42Entries) {
+                    if (entry.containsWarnings()) {
                         return true;
                     }
                 }
@@ -1442,7 +1464,76 @@ public class ApkSigningBlockUtils {
             return mWarnings;
         }
 
+        /**
+         * Summary of a single V4.2 extension entry. For entries whose {@code entry_version} is not
+         * supported by this release, the body is skipped unread and {@link #signers} is empty.
+         */
+        public static class V42EntryInfo {
+            public final int blockId;
+            public final int minSdkVersion;
+            public final int maxSdkVersion;
+            public final int entryVersion;
+
+            /**
+             * The raw 32-bit entry selection flags bitmask; bit 0 marks an entry targeting a
+             * platform release under development and unrecognized bits are ignored.
+             */
+            public final int flags;
+
+            public final List<SignerInfo> signers;
+
+            /**
+             * Constructs a V4.2 extension entry verification summary.
+             *
+             * @param blockId the APK Signing Block ID targeted by the entry
+             * @param minSdkVersion the minimum Android SDK version (inclusive) targeted by the
+             *     entry
+             * @param maxSdkVersion the maximum Android SDK version (inclusive) targeted by the
+             *     entry
+             * @param entryVersion the wire format version of the entry
+             * @param flags the entry selection flags bitmask
+             * @param signers the parsed and verified signer records, or {@code null} or empty for
+             *     unsupported versions
+             */
+            public V42EntryInfo(
+                    int blockId,
+                    int minSdkVersion,
+                    int maxSdkVersion,
+                    int entryVersion,
+                    int flags,
+                    List<SignerInfo> signers) {
+                this.blockId = blockId;
+                this.minSdkVersion = minSdkVersion;
+                this.maxSdkVersion = maxSdkVersion;
+                this.entryVersion = entryVersion;
+                this.flags = flags;
+                this.signers =
+                        signers != null
+                                ? Collections.unmodifiableList(new ArrayList<>(signers))
+                                : Collections.emptyList();
+            }
+
+            public boolean containsErrors() {
+                for (SignerInfo signer : signers) {
+                    if (signer.containsErrors()) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            public boolean containsWarnings() {
+                for (SignerInfo signer : signers) {
+                    if (signer.containsWarnings()) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+
         public static class SignerInfo extends ApkSignerInfo {
+            public int blockId;
             public List<ContentDigest> contentDigests = new ArrayList<>();
             public Map<ContentDigestAlgorithm, byte[]> verifiedContentDigests = new HashMap<>();
             public List<Signature> signatures = new ArrayList<>();

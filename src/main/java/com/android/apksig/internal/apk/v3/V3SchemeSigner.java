@@ -22,6 +22,7 @@ import static com.android.apksig.internal.apk.ApkSigningBlockUtils.encodeAsSeque
 import static com.android.apksig.internal.apk.ApkSigningBlockUtils.encodeCertificates;
 import static com.android.apksig.internal.apk.ApkSigningBlockUtils.encodePublicKey;
 
+import com.android.apksig.Constants;
 import com.android.apksig.SigningCertificateLineage;
 import com.android.apksig.internal.apk.ApkSigningBlockUtils;
 import com.android.apksig.internal.apk.ApkSigningBlockUtils.SignerConfig;
@@ -158,7 +159,9 @@ public class V3SchemeSigner {
                 // digest being the weak link. SHA-512 is the next strongest supported digest.
                 return Collections.singletonList(SignatureAlgorithm.ECDSA_WITH_SHA512);
             }
-        } else if ("ML-DSA".equalsIgnoreCase(keyAlgorithm)) {
+        } else if ("ML-DSA".equalsIgnoreCase(keyAlgorithm)
+                || Constants.OID_ML_DSA_65.equals(keyAlgorithm)
+                || Constants.OID_ML_DSA_87.equals(keyAlgorithm)) {
             List<SignatureAlgorithm> algorithms = new ArrayList<>();
             algorithms.add(SignatureAlgorithm.ML_DSA);
             return algorithms;

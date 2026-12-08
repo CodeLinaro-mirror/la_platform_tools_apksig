@@ -96,6 +96,23 @@ public class V4Signature {
             this.signature = signature;
         }
 
+        /**
+         * Returns a placeholder {@link SigningInfo} for the V4.0 default signer slot when an APK
+         * has no classical V2/V3.0 signer. It has signature algorithm {@code 0} and empty byte
+         * fields, serializing to 24 bytes (28 bytes including the {@code signing_infos} length
+         * prefix).
+         */
+        public static SigningInfo placeholder() {
+            byte[] empty = new byte[0];
+            return new SigningInfo(
+                    empty,
+                    empty,
+                    empty,
+                    empty,
+                    V4ExtensionRegion.PLACEHOLDER_SIGNATURE_ALGORITHM_ID,
+                    empty);
+        }
+
         public static SigningInfo fromByteArray(byte[] bytes) throws IOException {
             return fromByteBuffer(ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN));
         }
@@ -224,11 +241,19 @@ public class V4Signature {
     // Can contain either SigningInfo or SigningInfo + one or multiple SigningInfoBlock.
     // Passed as-is to the kernel. Can be retrieved later.
     public final byte[] signingInfos;
+    // Optional post-tree V4.2 extension region bytes (null when absent).
+    public final byte[] extensionRegion;
 
     public V4Signature(int version, byte[] hashingInfo, byte[] signingInfos) {
+        this(version, hashingInfo, signingInfos, null);
+    }
+
+    public V4Signature(
+            int version, byte[] hashingInfo, byte[] signingInfos, byte[] extensionRegion) {
         this.version = version;
         this.hashingInfo = hashingInfo;
         this.signingInfos = signingInfos;
+        this.extensionRegion = extensionRegion;
     }
 
     public static V4Signature readFrom(InputStream stream) throws IOException {
