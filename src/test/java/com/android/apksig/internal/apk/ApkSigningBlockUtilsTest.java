@@ -23,8 +23,10 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
@@ -85,9 +87,21 @@ public class ApkSigningBlockUtilsTest {
 
         ApkSigningBlockUtils.computeOneMbChunkContentDigests(
                 RunnablesExecutor.SINGLE_THREADED,
-                algos, dataSource, outputContentDigestsNew);
+                algos, dataSource, outputContentDigestsNew, null);
 
         assertEqualDigests(outputContentDigestsOld, outputContentDigestsNew);
+    }
+
+    @Test
+    public void testNewVersionMatchesOld_withDirectByteBuffer() throws Exception {
+        // Like a memory-mapped APK, from which chunks are hashed without being copied.
+        ByteBuffer buffer = ByteBuffer.allocateDirect(3 * 1024 * 1024 + 12345);
+        for (int i = 0; i < buffer.capacity(); ++i) {
+            buffer.put(i, (byte) (i % BASE));
+        }
+        dataSource = new DataSource[] {DataSources.asDataSource(buffer)};
+
+        testNewVersionMatchesOld();
     }
 
     @Test
@@ -99,7 +113,7 @@ public class ApkSigningBlockUtilsTest {
 
         ApkSigningBlockUtils.computeOneMbChunkContentDigests(
                 RunnablesExecutor.SINGLE_THREADED,
-                algos, dataSource, outputContentDigests);
+                algos, dataSource, outputContentDigests, null);
 
         ApkSigningBlockUtils.computeOneMbChunkContentDigests(
                 (RunnablesProvider provider) -> {
@@ -122,7 +136,7 @@ public class ApkSigningBlockUtilsTest {
                         throw new RuntimeException(e);
                     }
                 },
-                algos, dataSource, outputContentDigestsMultithreaded);
+                algos, dataSource, outputContentDigestsMultithreaded, null);
 
         assertEqualDigests(outputContentDigestsMultithreaded, outputContentDigests);
     }
@@ -144,6 +158,34 @@ public class ApkSigningBlockUtilsTest {
                         Resources.FIRST_RSA_2048_SIGNER_RESOURCE_NAME + ".x509.pem");
 
         assertFalse(ApkSigningBlockUtils.isPqcSigner(List.of(pqcCertificate)));
+    }
+
+    @Test
+    public void testVerityLeafHashesComputedWithContentDigests() throws Exception {
+        Set<ContentDigestAlgorithm> algos =
+                EnumSet.of(ContentDigestAlgorithm.CHUNKED_SHA256,
+                        ContentDigestAlgorithm.CHUNKED_SHA512);
+        Map<ContentDigestAlgorithm, byte[]> outputContentDigests =
+                new EnumMap<>(ContentDigestAlgorithm.class);
+        Map<ContentDigestAlgorithm, byte[]> outputContentDigestsWithLeaves =
+                new EnumMap<>(ContentDigestAlgorithm.class);
+        byte[] leafHashes = ApkSigningBlockUtils.newVerityLeafHashes(dataSource[0].size());
+
+        ApkSigningBlockUtils.computeOneMbChunkContentDigests(
+                RunnablesExecutor.SINGLE_THREADED, algos, dataSource, outputContentDigests, null);
+        ApkSigningBlockUtils.computeOneMbChunkContentDigests(
+                RunnablesExecutor.MULTI_THREADED,
+                algos, dataSource, outputContentDigestsWithLeaves, leafHashes);
+
+        assertEqualDigests(outputContentDigests, outputContentDigestsWithLeaves);
+        // Leaves of the full 4 KB pages of dataSource[0] only.
+        assertEquals(dataSource[0].size() / 4096 * 32, leafHashes.length);
+        MessageDigest md = MessageDigest.getInstance("SHA-256");
+        for (int i = 0; i < leafHashes.length / 32; i++) {
+            md.update(dataSource[0].getByteBuffer(i * 4096L, 4096));
+            assertArrayEquals(
+                    md.digest(), Arrays.copyOfRange(leafHashes, i * 32, (i + 1) * 32));
+        }
     }
 
     private void assertEqualDigests(

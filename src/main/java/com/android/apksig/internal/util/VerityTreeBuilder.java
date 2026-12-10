@@ -16,23 +16,21 @@
 
 package com.android.apksig.internal.util;
 
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
-
 import com.android.apksig.internal.zip.ZipUtils;
 import com.android.apksig.util.DataSink;
 import com.android.apksig.util.DataSource;
 import com.android.apksig.util.DataSources;
+import com.android.apksig.util.RunnablesExecutor;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.security.DigestException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Phaser;
-import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * VerityTreeBuilder is used to generate the root hash of verity tree built from the input file.
@@ -45,15 +43,6 @@ public class VerityTreeBuilder implements AutoCloseable {
      * Maximum size (in bytes) of each node of the tree.
      */
     private final static int CHUNK_SIZE = 4096;
-    /**
-     * Maximum parallelism while calculating digests.
-     */
-    private final static int DIGEST_PARALLELISM = Math.min(32,
-            Runtime.getRuntime().availableProcessors());
-    /**
-     * Queue size.
-     */
-    private final static int MAX_OUTSTANDING_CHUNKS = 4;
     /**
      * Typical prefetch size.
      */
@@ -71,21 +60,21 @@ public class VerityTreeBuilder implements AutoCloseable {
 
     private final MessageDigest mMd;
 
-    private final ExecutorService mExecutor =
-            new ThreadPoolExecutor(DIGEST_PARALLELISM, DIGEST_PARALLELISM,
-                    0L, MILLISECONDS,
-                    new ArrayBlockingQueue<>(MAX_OUTSTANDING_CHUNKS),
-                    new ThreadPoolExecutor.CallerRunsPolicy());
+    private final RunnablesExecutor mExecutor;
 
     public VerityTreeBuilder(byte[] salt) throws NoSuchAlgorithmException {
+        this(salt, RunnablesExecutor.MULTI_THREADED);
+    }
+
+    public VerityTreeBuilder(byte[] salt, RunnablesExecutor executor)
+            throws NoSuchAlgorithmException {
         mSalt = salt;
         mMd = getNewMessageDigest();
+        mExecutor = executor;
     }
 
     @Override
-    public void close() {
-        mExecutor.shutdownNow();
-    }
+    public void close() {}
 
     /**
      * Returns the root hash of the APK verity tree built from ZIP blocks.
@@ -119,7 +108,7 @@ public class VerityTreeBuilder implements AutoCloseable {
      * Returns the root hash of the verity tree built from the data source.
      */
     public byte[] generateVerityTreeRootHash(DataSource fileSource) throws IOException {
-        ByteBuffer verityBuffer = generateVerityTree(fileSource);
+        ByteBuffer verityBuffer = generateVerityTree(fileSource, null);
         return getRootHashFromTree(verityBuffer);
     }
 
@@ -135,8 +124,13 @@ public class VerityTreeBuilder implements AutoCloseable {
      *
      * The tree is currently stored only in memory and is never written out.  Nevertheless, it is
      * the actual verity tree format on disk, and is supposed to be re-generated on device.
+     *
+     * @param precomputedLeafHashes if not {@code null}, the digests of the first {@code
+     *     precomputedLeafHashes.length / digestSize} 4 KB blocks of {@code fileSource}, which are
+     *     used instead of computing them. They must have been computed with the same salt.
      */
-    public ByteBuffer generateVerityTree(DataSource fileSource) throws IOException {
+    public ByteBuffer generateVerityTree(DataSource fileSource, byte[] precomputedLeafHashes)
+            throws IOException {
         int digestSize = mMd.getDigestLength();
 
         // Calculate the summed area table of level size. In other word, this is the offset
@@ -152,7 +146,14 @@ public class VerityTreeBuilder implements AutoCloseable {
             DataSource src;
             if (i == levelOffset.length - 2) {
                 src = fileSource;
-                digestDataByChunks(src, middleBufferSink);
+                long precomputedSize = 0;
+                if (precomputedLeafHashes != null) {
+                    middleBufferSink.consume(
+                            precomputedLeafHashes, 0, precomputedLeafHashes.length);
+                    precomputedSize = (long) precomputedLeafHashes.length / digestSize * CHUNK_SIZE;
+                }
+                digestDataByChunks(
+                        src.slice(precomputedSize, src.size() - precomputedSize), middleBufferSink);
             } else {
                 src = DataSources.asDataSource(slice(verityBuffer.asReadOnlyBuffer(),
                         levelOffset[i + 1], levelOffset[i + 2]));
@@ -220,50 +221,55 @@ public class VerityTreeBuilder implements AutoCloseable {
         /** Single IO operation size, in chunks. */
         final int ioSizeChunks = MAX_PREFETCH_CHUNKS;
 
-        final byte[][] hashes = new byte[chunks][];
+        final int digestSize = mMd.getDigestLength();
+        final byte[] hashes = new byte[Math.multiplyExact(chunks, digestSize)];
 
-        Phaser tasks = new Phaser(1);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
 
-        // Reading the input file as fast as we can.
         final long maxReadSize = ioSizeChunks * CHUNK_SIZE;
+        final int reads = (int) divideRoundup(size, maxReadSize);
+        AtomicInteger nextRead = new AtomicInteger();
 
-        long readOffset = 0;
-        int startChunkIndex = 0;
-        while (readOffset < size) {
-            final long readLimit = Math.min(readOffset + maxReadSize, size);
-            final int readSize = (int) (readLimit - readOffset);
-            final int bufferSizeChunks = (int) divideRoundup(readSize, CHUNK_SIZE);
-
-            // Overllocating to zero-pad last chunk.
-            // With 4MiB block size, 32 threads and 4 queue size we might allocate up to 144MiB.
-            final ByteBuffer buffer = ByteBuffer.allocate(bufferSizeChunks * CHUNK_SIZE);
-            dataSource.copyTo(readOffset, readSize, buffer);
-            buffer.rewind();
-
-            final int readChunkIndex = startChunkIndex;
-            Runnable task = () -> {
+        Runnable task = () -> {
+            try {
                 final MessageDigest md = cloneMessageDigest();
-                for (int offset = 0, finish = buffer.capacity(), chunkIndex = readChunkIndex;
-                        offset < finish; offset += CHUNK_SIZE, ++chunkIndex) {
-                    ByteBuffer chunk = slice(buffer, offset, offset + CHUNK_SIZE);
-                    hashes[chunkIndex] = saltedDigest(md, chunk);
+                for (int read = nextRead.getAndIncrement(); read < reads;
+                        read = nextRead.getAndIncrement()) {
+                    final long readOffset = read * maxReadSize;
+                    final int readSize = (int) Math.min(maxReadSize, size - readOffset);
+                    // Reading within the task parallelizes I/O, and avoids copying the data when
+                    // the data source is backed by a ByteBuffer (e.g. a memory-mapped file).
+                    ByteBuffer buffer = dataSource.getByteBuffer(readOffset, readSize);
+                    for (int offset = 0, chunkIndex = read * ioSizeChunks; offset < readSize;
+                            offset += CHUNK_SIZE, ++chunkIndex) {
+                        ByteBuffer chunk =
+                                slice(buffer, offset, Math.min(offset + CHUNK_SIZE, readSize));
+                        if (chunk.remaining() < CHUNK_SIZE) {
+                            // Zero-pad the last chunk.
+                            ByteBuffer paddedChunk = ByteBuffer.allocate(CHUNK_SIZE);
+                            paddedChunk.put(chunk);
+                            paddedChunk.rewind();
+                            chunk = paddedChunk;
+                        }
+                        saltedDigest(md, chunk, hashes, chunkIndex * digestSize);
+                    }
                 }
-                tasks.arriveAndDeregister();
-            };
-            tasks.register();
-            mExecutor.execute(task);
-
-            startChunkIndex += bufferSizeChunks;
-            readOffset += readSize;
+            } catch (Throwable e) {
+                failure.compareAndSet(null, e);
+            }
+        };
+        // Spinning up worker threads is not worth it for a single read (e.g. upper tree levels).
+        RunnablesExecutor executor = reads > 1 ? mExecutor : RunnablesExecutor.SINGLE_THREADED;
+        executor.execute(() -> task);
+        Throwable error = failure.get();
+        if (error instanceof Error) {
+            throw (Error) error;
+        }
+        if (error != null) {
+            throw new IOException("Failed to digest data", error);
         }
 
-        // Waiting for the tasks to complete.
-        tasks.arriveAndAwaitAdvance();
-
-        // Streaming hashes back.
-        for (byte[] hash : hashes) {
-            dataSink.consume(hash, 0, hash.length);
-        }
+        dataSink.consume(hashes, 0, hashes.length);
     }
 
     /** Returns the digest of data with salt prepended. */
@@ -272,12 +278,23 @@ public class VerityTreeBuilder implements AutoCloseable {
     }
 
     private byte[] saltedDigest(MessageDigest md, ByteBuffer data) {
+        byte[] digest = new byte[md.getDigestLength()];
+        saltedDigest(md, data, digest, 0);
+        return digest;
+    }
+
+    /** Writes the digest of data with salt prepended into {@code out} at {@code outOffset}. */
+    private void saltedDigest(MessageDigest md, ByteBuffer data, byte[] out, int outOffset) {
         md.reset();
         if (mSalt != null) {
             md.update(mSalt);
         }
         md.update(data);
-        return md.digest();
+        try {
+            md.digest(out, outOffset, md.getDigestLength());
+        } catch (DigestException e) {
+            throw new IllegalStateException("Failed to compute digest", e);
+        }
     }
 
     /** Divides a number and round up to the closest integer. */

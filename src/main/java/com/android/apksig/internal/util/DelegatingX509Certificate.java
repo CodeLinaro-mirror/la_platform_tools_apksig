@@ -211,7 +211,6 @@ public class DelegatingX509Certificate extends X509Certificate {
     }
 
     @Override
-    @SuppressWarnings("AndroidJdkLibsChecker")
     public void verify(PublicKey key, Provider sigProvider) throws CertificateException,
             NoSuchAlgorithmException, InvalidKeyException, SignatureException {
         mDelegate.verify(key, sigProvider);

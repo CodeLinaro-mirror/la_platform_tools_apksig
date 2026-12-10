@@ -16,6 +16,8 @@
 
 package com.android.apksig.internal.zip;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
+
 import com.android.apksig.apk.ApkFormatException;
 import com.android.apksig.internal.util.Pair;
 import com.android.apksig.util.DataSource;
@@ -600,6 +602,95 @@ public abstract class ZipUtils {
 
     public static int getUnsignedInt16(ByteBuffer buffer) {
         return buffer.getShort() & 0xffff;
+    }
+
+    /**
+     * Finds a specific Central Directory Record by name, minimizing object allocations. Returns null
+     * if the record is not found.
+     */
+    @SuppressWarnings("ReturnMissingNullable")
+    public static CentralDirectoryRecord findCentralDirectoryRecord(
+            DataSource apk, ZipSections apkSections, String targetName)
+            throws IOException, ApkFormatException {
+        long cdSizeBytes = apkSections.getZipCentralDirectorySizeBytes();
+        if (cdSizeBytes > Integer.MAX_VALUE) {
+            throw new ApkFormatException("ZIP Central Directory too large: " + cdSizeBytes);
+        }
+        long cdOffset = apkSections.getZipCentralDirectoryOffset();
+        ByteBuffer cd = apk.getByteBuffer(cdOffset, (int) cdSizeBytes);
+        cd.order(ByteOrder.LITTLE_ENDIAN);
+
+        byte[] targetNameBytes = targetName.getBytes(UTF_8);
+        int expectedCdRecordCount = apkSections.getZipCentralDirectoryRecordCount();
+
+        for (int i = 0; i < expectedCdRecordCount; i++) {
+            int recordStartPos = cd.position();
+            if (cd.remaining() < CentralDirectoryRecord.HEADER_SIZE_BYTES) {
+                break;
+            }
+            int recordSignature = cd.getInt();
+            if (recordSignature != CentralDirectoryRecord.RECORD_SIGNATURE) {
+                throw new ApkFormatException(
+                        "Malformed ZIP Central Directory record #"
+                                + (i + 1)
+                                + " at file offset "
+                                + (cdOffset + recordStartPos));
+            }
+
+            // According to the ZIP specification, the Central Directory record fixed header size
+            // preceding the file name length field is 28 bytes (signature 4B + version made by 2B +
+            // version needed 2B + gp flags 2B + compression method 2B + last mod time 2B +
+            // last mod date 2B + crc32 4B + compressed size 4B + uncompressed size 4B).
+            // See CentralDirectoryRecord.getRecord(ByteBuffer).
+            cd.position(recordStartPos + 28);
+            int nameSize = getUnsignedInt16(cd);
+            int extraSize = getUnsignedInt16(cd);
+            int commentSize = getUnsignedInt16(cd);
+
+            int nameStartPos = recordStartPos + CentralDirectoryRecord.HEADER_SIZE_BYTES;
+
+            int recordSizeBytes =
+                    CentralDirectoryRecord.HEADER_SIZE_BYTES + nameSize + extraSize + commentSize;
+            int nextRecordPos = recordStartPos + recordSizeBytes;
+
+            if (isEntryNameEqual(cd, nameStartPos, nameSize, targetNameBytes)) {
+                cd.position(recordStartPos);
+                try {
+                    return CentralDirectoryRecord.getRecord(cd);
+                } catch (ZipFormatException e) {
+                    throw new ApkFormatException(
+                            "Malformed ZIP Central Directory record #"
+                                    + (i + 1)
+                                    + " at file offset "
+                                    + (cdOffset + recordStartPos),
+                            e);
+                }
+            } else {
+                if (nextRecordPos > cd.limit()) {
+                    throw new ApkFormatException(
+                            "Malformed ZIP Central Directory record #"
+                                    + (i + 1)
+                                    + " at file offset "
+                                    + (cdOffset + recordStartPos)
+                                    + " exceeds Central Directory size");
+                }
+                cd.position(nextRecordPos);
+            }
+        }
+        return null;
+    }
+
+    private static boolean isEntryNameEqual(
+            ByteBuffer cd, int nameStartPos, int nameSize, byte[] targetNameBytes) {
+        if (nameSize != targetNameBytes.length) {
+            return false;
+        }
+        for (int j = 0; j < nameSize; j++) {
+            if (cd.get(nameStartPos + j) != targetNameBytes[j]) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public static List<CentralDirectoryRecord> parseZipCentralDirectory(

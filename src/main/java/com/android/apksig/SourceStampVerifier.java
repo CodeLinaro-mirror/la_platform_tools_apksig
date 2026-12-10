@@ -166,15 +166,9 @@ public class SourceStampVerifier {
         try {
             ZipSections zipSections = ApkUtilsLite.findZipSections(apk);
             // Attempt to obtain the source stamp's certificate digest from the APK.
-            List<CentralDirectoryRecord> cdRecords =
-                    ZipUtils.parseZipCentralDirectory(apk, zipSections);
-            CentralDirectoryRecord sourceStampCdRecord = null;
-            for (CentralDirectoryRecord cdRecord : cdRecords) {
-                if (SOURCE_STAMP_CERTIFICATE_HASH_ZIP_ENTRY_NAME.equals(cdRecord.getName())) {
-                    sourceStampCdRecord = cdRecord;
-                    break;
-                }
-            }
+            CentralDirectoryRecord sourceStampCdRecord =
+                    ZipUtils.findCentralDirectoryRecord(
+                            apk, zipSections, SOURCE_STAMP_CERTIFICATE_HASH_ZIP_ENTRY_NAME);
 
             // If the source stamp's certificate digest is not available within the APK then the
             // source stamp cannot be verified; check if a source stamp signing block is in the
@@ -274,6 +268,8 @@ public class SourceStampVerifier {
 
             if (mMinSdkVersion < AndroidSdkVersion.N
                     || signatureSchemeApkContentDigests.isEmpty()) {
+                List<CentralDirectoryRecord> cdRecords =
+                        ZipUtils.parseZipCentralDirectory(apk, zipSections);
                 Map<ContentDigestAlgorithm, byte[]> apkContentDigests =
                         getApkContentDigestFromV1SigningScheme(cdRecords, apk, zipSections, result);
                 signatureSchemeApkContentDigests.put(VERSION_JAR_SIGNATURE_SCHEME,

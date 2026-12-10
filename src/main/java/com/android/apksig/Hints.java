@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 package com.android.apksig;
-import java.io.IOException;
-import java.io.DataOutputStream;
 import java.io.ByteArrayOutputStream;
-import java.io.UnsupportedEncodingException;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Matcher;
@@ -60,6 +60,10 @@ public final class Hints {
         }
 
         public PatternWithRange(String pattern, long offset, long size) {
+            if (offset < 0 || size < 0) {
+                throw new IllegalArgumentException(
+                        "Negative offset (" + offset + ") or size (" + size + ")");
+            }
             this.pattern = Pattern.compile(pattern);
             this.offset = offset;
             this.size = size;
@@ -70,7 +74,9 @@ public final class Hints {
         }
 
         public ByteRange ClampToAbsoluteByteRange(ByteRange rangeIn) {
-            if (rangeIn.end - rangeIn.start < this.offset) {
+            if (this.size == 0
+                    || rangeIn.end <= rangeIn.start
+                    || rangeIn.end - rangeIn.start <= this.offset) {
                 return null;
             }
             long rangeOutStart = rangeIn.start + this.offset;
@@ -82,16 +88,42 @@ public final class Hints {
     }
 
     /**
-     * Create a blob of bytes that PinnerService understands as a
-     * sequence of byte ranges to pin.
+     * Create a blob of bytes that PinnerService understands as a sequence of byte ranges to pin,
+     * skipping empty or out-of-32-bit-range entries and coalescing consecutive non-decreasing
+     * overlapping or adjacent ranges.
      */
     public static byte[] encodeByteRangeList(List<ByteRange> pinByteRanges) {
         ByteArrayOutputStream bos = new ByteArrayOutputStream(pinByteRanges.size() * 8);
         DataOutputStream out = new DataOutputStream(bos);
         try {
+            boolean hasCurrent = false;
+            long curStart = 0;
+            long curEnd = 0;
             for (ByteRange pinByteRange : pinByteRanges) {
-                out.writeInt(clampToInt(pinByteRange.start));
-                out.writeInt(clampToInt(pinByteRange.end - pinByteRange.start));
+                if (pinByteRange == null) {
+                    continue;
+                }
+                long start = Math.max(0L, pinByteRange.start);
+                long end = pinByteRange.end;
+                if (end <= start || start >= Integer.MAX_VALUE) {
+                    continue;
+                }
+                if (!hasCurrent) {
+                    curStart = start;
+                    curEnd = end;
+                    hasCurrent = true;
+                } else if (start >= curStart && start <= curEnd) {
+                    curEnd = Math.max(curEnd, end);
+                } else {
+                    out.writeInt(clampToInt(curStart));
+                    out.writeInt(clampToInt(curEnd - curStart));
+                    curStart = start;
+                    curEnd = end;
+                }
+            }
+            if (hasCurrent) {
+                out.writeInt(clampToInt(curStart));
+                out.writeInt(clampToInt(curEnd - curStart));
             }
         } catch (IOException ex) {
             throw new AssertionError("impossible", ex);
@@ -101,22 +133,39 @@ public final class Hints {
 
     public static ArrayList<PatternWithRange> parsePinPatterns(byte[] patternBlob) {
         ArrayList<PatternWithRange> pinPatterns = new ArrayList<>();
-        try {
-            for (String rawLine : new String(patternBlob, "UTF-8").split("\n")) {
-                String line = rawLine.replaceFirst("#.*", "");  // # starts a comment
-                String[] fields = line.split(" ");
-                if (fields.length == 1) {
-                    pinPatterns.add(new PatternWithRange(fields[0]));
-                } else if (fields.length == 3) {
-                    long start = Long.parseLong(fields[1]);
-                    long end = Long.parseLong(fields[2]);
-                    pinPatterns.add(new PatternWithRange(fields[0], start, end - start));
-                } else {
-                    throw new AssertionError("bad pin pattern line " + line);
-                }
+        if (patternBlob == null || patternBlob.length == 0) {
+            return pinPatterns;
+        }
+        String text = new String(patternBlob, StandardCharsets.UTF_8);
+        if (text.startsWith("\uFEFF")) {
+            text = text.substring(1);
+        }
+        for (String rawLine : text.split("\\R")) {
+            int commentStart = rawLine.indexOf('#');
+            String line =
+                    (commentStart >= 0 ? rawLine.substring(0, commentStart) : rawLine).trim();
+            if (line.isEmpty()) {
+                continue;
             }
-        } catch (UnsupportedEncodingException ex) {
-            throw new RuntimeException("UTF-8 must be supported", ex);
+            String[] fields = line.split("\\s+");
+            if (fields.length == 1) {
+                pinPatterns.add(new PatternWithRange(fields[0]));
+            } else if (fields.length == 3) {
+                long start;
+                long end;
+                try {
+                    start = Long.parseLong(fields[1]);
+                    end = Long.parseLong(fields[2]);
+                } catch (NumberFormatException ex) {
+                    throw new IllegalArgumentException("bad pin pattern line " + line, ex);
+                }
+                if (start < 0 || end <= start) {
+                    throw new IllegalArgumentException("bad pin byte range in line " + line);
+                }
+                pinPatterns.add(new PatternWithRange(fields[0], start, end - start));
+            } else {
+                throw new IllegalArgumentException("bad pin pattern line " + line);
+            }
         }
         return pinPatterns;
     }

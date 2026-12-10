@@ -280,7 +280,20 @@ public class V3SchemeVerifier {
             Set<ContentDigestAlgorithm> contentDigestsToVerify,
             ApkSigningBlockUtils.Result result) throws NoSuchAlgorithmException {
         try {
+            int blockId;
+            switch (result.signatureSchemeVersion) {
+                case ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V32:
+                    blockId = V3SchemeConstants.APK_SIGNATURE_SCHEME_V32_BLOCK_ID;
+                    break;
+                case ApkSigningBlockUtils.VERSION_APK_SIGNATURE_SCHEME_V31:
+                    blockId = V3SchemeConstants.APK_SIGNATURE_SCHEME_V31_BLOCK_ID;
+                    break;
+                default:
+                    blockId = V3SchemeConstants.APK_SIGNATURE_SCHEME_V3_BLOCK_ID;
+                    break;
+            }
             new V3SchemeVerifier.Builder(apkSignatureSchemeV3Block)
+                    .setBlockId(blockId)
                     .setResult(result)
                     .setContentDigestsToVerify(contentDigestsToVerify)
                     .setFullVerification(false)
@@ -669,30 +682,34 @@ public class V3SchemeVerifier {
                         schemeVersion);
                 return;
             }
-            int attrHybridMinSdkVersion = optionalAttrHybridMinSdkVersion.getAsInt();
-            if (!mOptionalHybridMinSdkVersion.isPresent()) {
-                result.addError(Issue.V32_BLOCK_MISSING, schemeVersion, attrHybridMinSdkVersion);
-                return;
-            }
-            int hybridMinSdkVersion = mOptionalHybridMinSdkVersion.getAsInt();
-            if (attrHybridMinSdkVersion != hybridMinSdkVersion) {
-                result.addError(
-                        Issue.V32_HYBRID_MIN_SDK_MISMATCH,
-                        schemeVersion,
-                        attrHybridMinSdkVersion,
-                        hybridMinSdkVersion);
-                return;
-            }
-            if (optionalAttrHybridMaxSdkVersion.isPresent()) {
-                int attrHybridMaxSdkVersion = optionalAttrHybridMaxSdkVersion.getAsInt();
-                int hybridMaxSdkVersion = mOptionalHybridMaxSdkVersion.orElse(Integer.MAX_VALUE);
-                if (attrHybridMaxSdkVersion != hybridMaxSdkVersion) {
+            if (mFullVerification) {
+                int attrHybridMinSdkVersion = optionalAttrHybridMinSdkVersion.getAsInt();
+                if (!mOptionalHybridMinSdkVersion.isPresent()) {
                     result.addError(
-                            Issue.V32_HYBRID_MAX_SDK_MISMATCH,
-                            schemeVersion,
-                            attrHybridMaxSdkVersion,
-                            hybridMaxSdkVersion);
+                            Issue.V32_BLOCK_MISSING, schemeVersion, attrHybridMinSdkVersion);
                     return;
+                }
+                int hybridMinSdkVersion = mOptionalHybridMinSdkVersion.getAsInt();
+                if (attrHybridMinSdkVersion != hybridMinSdkVersion) {
+                    result.addError(
+                            Issue.V32_HYBRID_MIN_SDK_MISMATCH,
+                            schemeVersion,
+                            attrHybridMinSdkVersion,
+                            hybridMinSdkVersion);
+                    return;
+                }
+                if (optionalAttrHybridMaxSdkVersion.isPresent()) {
+                    int attrHybridMaxSdkVersion = optionalAttrHybridMaxSdkVersion.getAsInt();
+                    int hybridMaxSdkVersion =
+                            mOptionalHybridMaxSdkVersion.orElse(Integer.MAX_VALUE);
+                    if (attrHybridMaxSdkVersion != hybridMaxSdkVersion) {
+                        result.addError(
+                                Issue.V32_HYBRID_MAX_SDK_MISMATCH,
+                                schemeVersion,
+                                attrHybridMaxSdkVersion,
+                                hybridMaxSdkVersion);
+                        return;
+                    }
                 }
             }
         }
